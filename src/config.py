@@ -57,6 +57,12 @@ BGE_CHUNK_OVERLAP_TOKENS = 45  # Overlap 40-50 BGE tokens
 BGE_MIN_CHUNK_TOKENS = 80      # Normal chunk threshold
 BGE_CHUNKING_VERSION = "2.1.2"
 
+# Hybrid RRF Retrieval Settings (Phase 2.4)
+RRF_K_CONSTANT = 60
+HYBRID_CANDIDATE_POOL_SIZE = 20
+HYBRID_DENSE_WEIGHT = 1.0
+HYBRID_BM25_WEIGHT = 1.0
+
 # Canonical topic-to-domain mapping (8 clinical domains)
 TOPIC_TO_DOMAIN_MAP = {
     # Cardiovascular diseases
