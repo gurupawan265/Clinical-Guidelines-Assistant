@@ -63,6 +63,15 @@ HYBRID_CANDIDATE_POOL_SIZE = 20
 HYBRID_DENSE_WEIGHT = 1.0
 HYBRID_BM25_WEIGHT = 1.0
 
+# Hybrid Evidence Gate Settings (Phase 2.5 - Step 2)
+# Empirically derived on 40 clinical vs 16 OOD queries (clinical_guidelines_v2):
+#   - Observed BGE cosine sim gap: OOD max=0.5544 vs Clinical min=0.6415 -> midpoint 0.60
+#   - Observed OOD max BM25 score=18.9459 -> conservative lexical floor 20.0 (with token grounding)
+EVIDENCE_GATE_DENSE_MIN_SIMILARITY = 0.60
+EVIDENCE_GATE_BM25_LEXICAL_FLOOR = 20.0
+EVIDENCE_GATE_MIN_MEANINGFUL_TOKENS = 2
+EVIDENCE_GATE_MIN_MEANINGFUL_RATIO = 0.40
+
 # Canonical topic-to-domain mapping (8 clinical domains)
 TOPIC_TO_DOMAIN_MAP = {
     # Cardiovascular diseases
