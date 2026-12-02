@@ -36,8 +36,8 @@ type Message =
 const starterPrompts = [
   'What are common symptoms of asthma?',
   'What is hypertension?',
-  'What are current recommendations for adult vaccinations?',
-  'How can I find reliable guidance about a medication?',
+  'What are common symptoms of diabetes?',
+  'How is dengue virus transmitted?',
 ];
 
 function makeId(): string {
