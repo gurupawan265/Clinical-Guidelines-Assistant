@@ -273,12 +273,14 @@ function EmptyState({ onPrompt }: { onPrompt: (prompt: string) => void }) {
 }
 
 function Home() {
-  const [conversationId] = useState(() => readSession(CONVERSATION_KEY, makeId()));
+  const [conversationId, setConversationId] = useState(() => readSession(CONVERSATION_KEY, '') || makeId());
   const [messages, setMessages] = useState<Message[]>(() => readSession<Message[]>(MESSAGES_KEY, []));
   const [isDarkMode, setIsDarkMode] = useState(readTheme);
   const [draft, setDraft] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [hasConnectionError, setHasConnectionError] = useState(false);
+  const conversationIdRef = useRef(conversationId);
+  conversationIdRef.current = conversationId;
   const scrollAnchor = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
 
@@ -320,23 +322,28 @@ function Home() {
     const question = draft.trim();
     if (!question || isLoading) return;
 
+    const requestConversationId = conversationId;
     setDraft('');
     setHasConnectionError(false);
     setMessages((current) => [...current, { id: makeId(), role: 'user', content: question }]);
     setIsLoading(true);
 
     try {
-      const result = await sendChatMessage({ message: question, conversation_id: conversationId });
+      const result = await sendChatMessage({ message: question, conversation_id: requestConversationId });
+      if (conversationIdRef.current !== requestConversationId) return;
       setMessages((current) => [
         ...current,
         { id: makeId(), role: 'assistant', content: result.answer, route: result.route, sources: result.sources },
       ]);
     } catch (error) {
+      if (conversationIdRef.current !== requestConversationId) return;
       setHasConnectionError(true);
       const message = error instanceof Error ? error.message : 'The chat service is unavailable. Please try again.';
       setMessages((current) => [...current, { id: makeId(), role: 'error', content: message }]);
     } finally {
-      setIsLoading(false);
+      if (conversationIdRef.current === requestConversationId) {
+        setIsLoading(false);
+      }
     }
   };
 
@@ -353,9 +360,19 @@ function Home() {
   };
 
   const resetConversation = () => {
+    const nextConversationId = makeId();
+    conversationIdRef.current = nextConversationId;
+    setConversationId(nextConversationId);
     setMessages([]);
     setDraft('');
     setHasConnectionError(false);
+    setIsLoading(false);
+    try {
+      sessionStorage.setItem(CONVERSATION_KEY, JSON.stringify(nextConversationId));
+      sessionStorage.setItem(MESSAGES_KEY, JSON.stringify([]));
+    } catch {
+      // Session persistence is best effort.
+    }
   };
 
   return (
