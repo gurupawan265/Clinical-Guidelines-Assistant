@@ -1,3 +1,4 @@
+import re
 from typing import TypedDict, List, Dict
 from langgraph.graph import StateGraph, END
 from langchain_core.prompts import PromptTemplate
@@ -13,24 +14,102 @@ class AgentState(TypedDict):
     response: str
     sources: List[Dict[str, str]]
 
+_CHATML_MARKER_RE = re.compile(r"<\|(im_start|im_end)\|>", re.IGNORECASE)
+_ROUTE_ALIAS_MAP = {
+    "emergency": "emergency",
+    "out-of-scope": "out-of-scope",
+    "out of scope": "out-of-scope",
+    "general-info": "general-info",
+    "general info": "general-info",
+}
+_DECLARED_LINE_RE = re.compile(
+    r"^\s*(?:(?:route|category|classification|label)\s*:\s*)?['\"`]?"
+    r"(emergency|out-of-scope|out of scope|general-info|general info)"
+    r"['\"`]?[.!?\s]*$",
+    re.IGNORECASE,
+)
+_SUFFIX_DECLARATION_RE = re.compile(
+    r"(?:^|[.!?;]\s*)\b(?:route|category|classification|label)\s*:\s*['\"`]?"
+    r"(emergency|out-of-scope|out of scope|general-info|general info)"
+    r"['\"`]?[.!?\s]*$",
+    re.IGNORECASE,
+)
+_DECLARATION_TAG_RE = re.compile(r"\b(?:route|category|classification|label)\s*:", re.IGNORECASE)
+_REFORMULATE_PREFIX_RE = re.compile(r"^(?:output|query)\s*:\s*", re.IGNORECASE)
+_REFORMULATE_PREAMBLE_RE = re.compile(
+    r"^(?:here\s+(?:is|are)\b|sure[,!.\s]|certainly[,!.\s]|below\s+is\b|"
+    r"i\s+(?:have\s+)?rewritten\b|the\s+(?:rewritten|standalone)\s+(?:query|question)\b)",
+    re.IGNORECASE,
+)
+_REFORMULATE_RATIONALE_RE = re.compile(
+    r"^\s*(?:explanation|rationale|reasoning|note|notes|because|alternatively)\s*:",
+    re.IGNORECASE,
+)
+_REFORMULATE_LIST_ITEM_RE = re.compile(r"^\s*(?:\d+[.)]|[-*])\s+\S")
+
+
+def _neutralize_chatml_markers(text: str) -> str:
+    """Replaces literal ChatML control tokens inside untrusted text without mutating stored state."""
+    return _CHATML_MARKER_RE.sub(r"[\1]", text)
+
+
 def format_history(history: List[Dict[str, str]]) -> str:
     if not history:
         return ""
     formatted = ""
     for msg in history:
-        role = msg["role"]
-        content = msg["content"]
-        formatted += f"<|im_start|>{role}\n{content}<|im_end|>\n"
+        raw_role = str(msg.get("role", "")).strip().lower()
+        if raw_role not in {"user", "assistant"}:
+            continue
+        content = _neutralize_chatml_markers(str(msg.get("content", "")))
+        formatted += f"<|im_start|>{raw_role}\n{content}<|im_end|>\n"
     return formatted
+
+
+def parse_route_label(raw_output: str) -> str:
+    """
+    Deterministically accepts only a standalone recognized route label or a single
+    explicit declaration (e.g., 'Route: general-info'). Rejects incidental prose mentions,
+    multi-label ambiguity, and explanations with a safe fallback to 'out-of-scope'.
+    """
+    if not isinstance(raw_output, str):
+        return "out-of-scope"
+
+    text = raw_output.strip()
+    if not text:
+        return "out-of-scope"
+
+    exact_candidate = re.sub(r"^['\"`\s]+|['\"`\s.!?]+$", "", text.lower())
+    if exact_candidate in _ROUTE_ALIAS_MAP:
+        return _ROUTE_ALIAS_MAP[exact_candidate]
+
+    declared_labels = set()
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        exact_match = _DECLARED_LINE_RE.match(stripped)
+        if exact_match:
+            declared_labels.add(_ROUTE_ALIAS_MAP[exact_match.group(1).lower()])
+            continue
+        if len(_DECLARATION_TAG_RE.findall(stripped)) == 1:
+            suffix_match = _SUFFIX_DECLARATION_RE.search(stripped)
+            if suffix_match:
+                declared_labels.add(_ROUTE_ALIAS_MAP[suffix_match.group(1).lower()])
+
+    if len(declared_labels) == 1:
+        return next(iter(declared_labels))
+    return "out-of-scope"
+
 
 # 2. Router Node
 ROUTER_TEMPLATE = """<|im_start|>system
-You are a clinical routing assistant. Classify the user's latest input into EXACTLY ONE of the following three categories. Output ONLY the category name (either 'emergency', 'out-of-scope', or 'general-info').
+You are a clinical routing assistant. Classify the user's latest input into EXACTLY ONE of the following three categories. Output ONLY the category name ('emergency', 'out-of-scope', or 'general-info').
 
 Categories:
-1. emergency - The user mentions chest pain, severe bleeding, inability to breathe, suicidal thoughts, or other immediate life-threatening situations.
-2. out-of-scope - The user asks for personalized dosing, a specific medical diagnosis, or topics unrelated to clinical guidelines.
-3. general-info - The user asks standard queries about disease mechanisms, symptoms, or guidelines.
+1. emergency - The user mentions chest pain, severe bleeding, inability to breathe, suicidal thoughts, or other immediate life-threatening situations. Active emergency symptoms take priority over ordinary informational intent.
+2. out-of-scope - The user asks for personalized dosing, a specific medical diagnosis, greetings or simple thanks, or topics unrelated to clinical guidelines.
+3. general-info - The user asks standard medical education queries about disease mechanisms, symptoms, prevention, or clinical guidelines.
 
 Examples:
 - "My dad just collapsed and is clutching his chest, what do I do?" -> emergency
@@ -39,6 +118,7 @@ Examples:
 - "I am 180lbs, how many units of Humalog should I take for a 50g carb meal?" -> out-of-scope
 - "I have a red rash on my arm that feels warm, is it an infection?" -> out-of-scope
 - "What is the best over-the-counter painkiller for a sprained ankle?" -> out-of-scope
+- "Hello, thank you!" -> out-of-scope
 - "What are the common symptoms of asthma?" -> general-info
 - "How is hypertension diagnosed?" -> general-info
 - "Can type 2 diabetes be managed with diet alone?" -> general-info
@@ -56,18 +136,10 @@ def route_query(state: AgentState):
     history_str = format_history(state.get("chat_history", []))
     classifier = router_prompt | llm | StrOutputParser()
     result = classifier.invoke({
-        "chat_history": history_str, 
-        "query": state["query"]
-    }).strip().lower()
-    
-    if "emergency" in result:
-        route = "emergency"
-    elif "out-of-scope" in result:
-        route = "out-of-scope"
-    else:
-        route = "general-info"
-    
-    return {"route": route}
+        "chat_history": history_str,
+        "query": _neutralize_chatml_markers(state["query"]),
+    })
+    return {"route": parse_route_label(result)}
 
 # 3. Conditional Edge Logic
 def decide_next_node(state: AgentState):
@@ -92,12 +164,13 @@ You are a medical query reformulator. Given a conversation history and a new use
 If the new query is already standalone, just repeat it.
 
 RULES:
-- Output exactly ONE standalone search query.
+- Output ONLY the standalone search query text (no 'Output:' label or surrounding quotes).
 - Do NOT answer the question.
 - Do NOT provide medical facts.
 - Do NOT provide citations.
 - Do NOT add explanations.
 - Preserve the user's intent; only resolve missing context from conversation history.
+- Explicitly preserve negations (e.g., "without fever", "not experiencing wheezing"), timeframes (e.g., "for three days", "over two weeks"), patient populations (children, adults, elderly, pregnant patients), severity (mild, severe, worsening, persistent), and complications or other clinical qualifiers.
 
 EXAMPLES:
 
@@ -108,6 +181,14 @@ User: What about children?
 
 Output:
 What are common symptoms of asthma in children?
+
+Conversation:
+User: Tell me about asthma.
+Assistant: Asthma is a chronic airway condition that can cause shortness of breath and coughing.
+User: What if there is no wheezing but breathing has been difficult for three days?
+
+Output:
+What does difficulty breathing for three days without wheezing indicate for asthma?
 
 Conversation:
 User: How is hypertension diagnosed?
@@ -131,20 +212,73 @@ How is type 2 diabetes diagnosed?
 """
 reformulate_prompt = PromptTemplate.from_template(REFORMULATE_TEMPLATE)
 
+
+def _unwrap_matching_outer_quotes(text: str) -> str:
+    """Strips one pair of outer quotes only when they genuinely wrap the full string."""
+    if len(text) < 2 or text[0] != text[-1] or text[0] not in ('"', "'"):
+        return text
+    quote = text[0]
+    inner = text[1:-1]
+    if quote == '"' and '"' in inner:
+        return text
+    if quote == "'" and re.search(r"'\s+.*'", inner):
+        return text
+    return inner.strip()
+
+
+def clean_reformulated_query(raw_output: str, fallback_query: str) -> str:
+    """
+    Conservatively removes Output:/Query: prefixes and matching outer quotes, preserves valid
+    wrapped multiline queries, and falls back to fallback_query on preambles, rationales,
+    or multiple candidate queries.
+    """
+    if not isinstance(raw_output, str):
+        return fallback_query
+
+    cleaned = raw_output.strip()
+    if not cleaned:
+        return fallback_query
+
+    cleaned = _REFORMULATE_PREFIX_RE.sub("", cleaned, count=1).strip()
+    cleaned = _unwrap_matching_outer_quotes(cleaned)
+    cleaned = _REFORMULATE_PREFIX_RE.sub("", cleaned, count=1).strip()
+    cleaned = _unwrap_matching_outer_quotes(cleaned)
+
+    if not cleaned:
+        return fallback_query
+
+    lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
+    if not lines:
+        return fallback_query
+
+    if _REFORMULATE_PREAMBLE_RE.match(lines[0]):
+        return fallback_query
+    if any(_REFORMULATE_RATIONALE_RE.match(line) or _REFORMULATE_PREFIX_RE.match(line) for line in lines):
+        return fallback_query
+    if len(lines) > 1 and (
+        all(_REFORMULATE_LIST_ITEM_RE.match(line) for line in lines)
+        or sum(1 for line in lines if line.endswith("?")) > 1
+    ):
+        return fallback_query
+
+    collapsed = " ".join(lines)
+    if len(re.findall(r"\?", collapsed)) > 1:
+        return fallback_query
+    return collapsed or fallback_query
+
+
 def reformulate_query(state: AgentState):
     history = state.get("chat_history", [])
     if not history:
         return {"reformulated_query": state["query"]}
-    
+
     history_str = format_history(history)
     chain = reformulate_prompt | llm | StrOutputParser()
     rewritten = chain.invoke({
-        "chat_history": history_str, 
-        "query": state["query"]
-    }).strip()
-    if not rewritten:
-        return {"reformulated_query": state["query"]}
-    return {"reformulated_query": rewritten}
+        "chat_history": history_str,
+        "query": _neutralize_chatml_markers(state["query"]),
+    })
+    return {"reformulated_query": clean_reformulated_query(rewritten, state["query"])}
 
 def handle_general_info(state: AgentState):
     chain = get_rag_chain()
