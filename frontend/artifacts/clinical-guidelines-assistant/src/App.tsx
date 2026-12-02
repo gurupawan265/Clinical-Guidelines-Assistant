@@ -17,6 +17,7 @@ import {
   Sun,
 } from 'lucide-react';
 import { ErrorBoundary } from '@/components/error-boundary';
+import { MarkdownContent } from '@/components/markdown-content';
 import { Toaster } from '@/components/ui/toaster';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { type ChatRoute, type ChatSource, sendChatMessage } from '@/lib/api';
@@ -195,8 +196,8 @@ function MessageItem({ message }: { message: Message }) {
             {status.label}
           </span>
         </div>
-        <div className="message-copy whitespace-pre-wrap text-base leading-8 text-stone-800 dark:text-stone-100 sm:text-[17px]" data-testid={`text-answer-${message.id}`}>
-          {message.content}
+        <div className="message-copy text-base leading-7 text-stone-800 dark:text-stone-100 sm:text-[17px] sm:leading-8" data-testid={`text-answer-${message.id}`}>
+          <MarkdownContent content={message.content} />
         </div>
         {message.route === 'general-info' && (
           <SourcesCard sources={message.sources} messageId={message.id} />
