@@ -1,0 +1,729 @@
+"""
+Focused Pytest Suite for Phase 2.5 Step 3 — Production Integration.
+
+Covers:
+1. Canonical `RAG_RETRIEVAL_MODE` feature flag (unset/default, legacy, hybrid, invalid)
+2. Lazy initialization of selected backend only (no simultaneous MiniLM + BGE loads)
+3. Hybrid retrieval followed by EvidenceGate filtering (accepted vs rejected vs OOD)
+4. Source title/URL extraction parity in legacy and hybrid modes (empty on rejections)
+5. Safety routing (`emergency`, `out-of-scope`) bypassing retrieval completely
+6. Output guardrail preservation on hybrid generation
+7. Multi-turn conversation history & query reformulation fidelity
+8. Singleton caching reuse across repeated requests and thread-safe concurrent init
+9. Mode-aware `/test-chroma` and `/chat` FastAPI endpoint behavior
+"""
+
+import concurrent.futures
+import os
+import sys
+import time
+from unittest.mock import MagicMock, patch
+
+import pytest
+from fastapi.testclient import TestClient
+from langchain_core.documents import Document
+from langchain_core.messages import AIMessage
+from langchain_core.runnables import RunnableLambda
+
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+from src.config import (
+    BackendInitializationError,
+    BackendRetrievalError,
+    ConfigurationError,
+    get_rag_retrieval_mode,
+)
+import src.rag.chain as chain_mod
+import src.agent.graph as graph_mod
+import src.main as main_mod
+from src.rag.evidence_gate import EvidenceGate
+
+
+@pytest.fixture(autouse=True)
+def _reset_singletons_and_env(monkeypatch):
+    """Ensure clean feature flag and cached singletons before and after each test."""
+    monkeypatch.delenv("RAG_RETRIEVAL_MODE", raising=False)
+    chain_mod._hybrid_retriever = None
+    chain_mod._evidence_gate = None
+    main_mod.conversations.clear()
+    yield
+    chain_mod._hybrid_retriever = None
+    chain_mod._evidence_gate = None
+    main_mod.conversations.clear()
+
+
+def _make_hybrid_cand(
+    chunk_id: str,
+    content: str,
+    dense_sim=None,
+    bm25_score=None,
+    rrf_score: float = 0.02,
+    dense_rank=None,
+    bm25_rank=None,
+    title: str = "WHO Guidelines",
+    url: str = "https://www.who.int/example",
+):
+    doc = Document(
+        page_content=content,
+        metadata={
+            "chunk_id": chunk_id,
+            "title": title,
+            "url": url,
+            "rrf_score": rrf_score,
+            "dense_rank": dense_rank,
+            "bm25_rank": bm25_rank,
+            "dense_similarity": dense_sim,
+            "bm25_score": bm25_score,
+        },
+    )
+    return {
+        "rank": 1,
+        "chunk_id": chunk_id,
+        "rrf_score": rrf_score,
+        "dense_rank": dense_rank,
+        "bm25_rank": bm25_rank,
+        "dense_similarity": dense_sim,
+        "bm25_score": bm25_score,
+        "document": doc,
+    }
+
+
+def _mock_llm_returning(content_sequence):
+    """Builds a mock Runnable-compatible object returning queued AIMessage replies."""
+    replies = list(content_sequence)
+
+    def _invoke(_input, *_args, **_kwargs):
+        text = replies.pop(0) if replies else "Default clinical answer."
+        return AIMessage(content=text)
+
+    return RunnableLambda(_invoke)
+
+
+# ---------------------------------------------------------------------------
+# 1. Feature Flag Validation
+# ---------------------------------------------------------------------------
+
+def test_retrieval_mode_defaults_to_legacy_when_unset(monkeypatch):
+    monkeypatch.delenv("RAG_RETRIEVAL_MODE", raising=False)
+    assert get_rag_retrieval_mode() == "legacy"
+
+
+def test_retrieval_mode_explicit_legacy_and_hybrid(monkeypatch):
+    monkeypatch.setenv("RAG_RETRIEVAL_MODE", "legacy")
+    assert get_rag_retrieval_mode() == "legacy"
+
+    monkeypatch.setenv("RAG_RETRIEVAL_MODE", "  LEGACY ")
+    assert get_rag_retrieval_mode() == "legacy"
+
+    monkeypatch.setenv("RAG_RETRIEVAL_MODE", "hybrid")
+    assert get_rag_retrieval_mode() == "hybrid"
+
+    monkeypatch.setenv("RAG_RETRIEVAL_MODE", "Hybrid")
+    assert get_rag_retrieval_mode() == "hybrid"
+
+
+@pytest.mark.parametrize("bad_mode", ["", "   ", "bm25", "bge", "invalid_mode", "true"])
+def test_retrieval_mode_rejects_invalid_values_clearly(monkeypatch, bad_mode):
+    monkeypatch.setenv("RAG_RETRIEVAL_MODE", bad_mode)
+    with pytest.raises(ValueError, match="Invalid RAG_RETRIEVAL_MODE"):
+        get_rag_retrieval_mode()
+
+    with pytest.raises(ValueError, match="Invalid RAG_RETRIEVAL_MODE"):
+        chain_mod.retrieve_and_gate("What are symptoms of asthma?")
+
+
+# ---------------------------------------------------------------------------
+# 2. Lazy Backend Isolation (Never Load MiniLM + BGE Simultaneously)
+# ---------------------------------------------------------------------------
+
+def test_legacy_mode_initializes_only_legacy_vector_store(monkeypatch):
+    doc = Document(
+        page_content="Asthma causes wheezing and shortness of breath.",
+        metadata={"title": "WHO Asthma", "url": "https://who.int/asthma"},
+    )
+    mock_vs = MagicMock()
+    mock_vs.similarity_search_with_score.return_value = [(doc, 0.45)]
+
+    with (
+        patch("src.rag.vector_store.get_vector_store", return_value=mock_vs) as spy_vs,
+        patch.object(chain_mod, "get_hybrid_retriever") as spy_hybrid,
+        patch.object(chain_mod, "get_evidence_gate") as spy_gate,
+    ):
+        # Default (unset -> legacy)
+        res = chain_mod.retrieve_and_gate("What causes asthma?")
+        assert res["context"] == "Asthma causes wheezing and shortness of breath."
+        assert len(res["docs"]) == 1
+        assert spy_vs.call_count == 1
+        assert spy_hybrid.call_count == 0
+        assert spy_gate.call_count == 0
+
+        # Explicit legacy
+        monkeypatch.setenv("RAG_RETRIEVAL_MODE", "legacy")
+        res2 = chain_mod.retrieve_and_gate("What causes asthma?")
+        assert len(res2["docs"]) == 1
+        assert spy_vs.call_count == 2
+        assert spy_hybrid.call_count == 0
+        assert spy_gate.call_count == 0
+
+
+def test_hybrid_mode_initializes_only_hybrid_backend(monkeypatch):
+    monkeypatch.setenv("RAG_RETRIEVAL_MODE", "hybrid")
+    cand = _make_hybrid_cand(
+        "who_asthma_001",
+        "Asthma airways narrow due to chronic inflammation.",
+        dense_sim=0.79,
+        bm25_score=24.0,
+        dense_rank=1,
+        bm25_rank=1,
+        title="WHO Asthma",
+        url="https://who.int/asthma",
+    )
+    mock_retriever = MagicMock()
+    mock_retriever.retrieve.return_value = [cand]
+
+    with (
+        patch("src.rag.vector_store.get_vector_store") as spy_vs,
+        patch("src.rag.hybrid_retriever.HybridRRFRetriever.from_existing_indexes", return_value=mock_retriever) as spy_factory,
+    ):
+        res = chain_mod.retrieve_and_gate("asthma airway inflammation")
+        assert len(res["docs"]) == 1
+        assert res["docs"][0].metadata["chunk_id"] == "who_asthma_001"
+        assert spy_factory.call_count == 1
+        assert spy_vs.call_count == 0
+
+
+# ---------------------------------------------------------------------------
+# 3. Hybrid Retrieval + EvidenceGate + Source Extraction
+# ---------------------------------------------------------------------------
+
+def test_hybrid_accepted_documents_only_reach_llm_and_sources(monkeypatch):
+    monkeypatch.setenv("RAG_RETRIEVAL_MODE", "hybrid")
+
+    strong_cand = _make_hybrid_cand(
+        "who_htn_001",
+        "Hypertension is diagnosed at >=140/90 mmHg.",
+        dense_sim=0.81,
+        bm25_score=28.0,
+        dense_rank=1,
+        bm25_rank=1,
+        title="WHO Hypertension",
+        url="https://who.int/hypertension",
+    )
+    weak_cand = _make_hybrid_cand(
+        "weak_002",
+        "SECRET_WEAK_TEXT unrelated digestive advice.",
+        dense_sim=0.51,
+        bm25_score=None,
+        dense_rank=2,
+        title="Weak Doc",
+        url="https://example.org/weak",
+    )
+    incidental_cand = _make_hybrid_cand(
+        "inc_003",
+        "SECRET_INCIDENTAL_TEXT clinic logistics.",
+        dense_sim=0.45,
+        bm25_score=16.0,
+        bm25_rank=2,
+        title="Incidental Doc",
+        url="https://example.org/incidental",
+    )
+    zero_cand = _make_hybrid_cand(
+        "zero_004",
+        "SECRET_ZERO_TEXT tuberculosis background.",
+        dense_sim=None,
+        bm25_score=0.0,
+        bm25_rank=5,
+        title="Zero Doc",
+        url="https://example.org/zero",
+    )
+    malformed_cand = {"chunk_id": "bad_005", "dense_similarity": float("nan"), "document": None}
+
+    mock_retriever = MagicMock()
+    mock_retriever.retrieve.return_value = [
+        strong_cand,
+        weak_cand,
+        incidental_cand,
+        zero_cand,
+        malformed_cand,
+    ]
+
+    captured_prompts = []
+
+    def _capture_llm(prompt_val):
+        captured_prompts.append(str(prompt_val))
+        return AIMessage(content="Hypertension is diagnosed at systolic >=140 or diastolic >=90 mmHg.")
+
+    fake_llm = RunnableLambda(_capture_llm)
+
+    with (
+        patch.object(chain_mod, "get_hybrid_retriever", return_value=mock_retriever),
+        patch.object(chain_mod, "llm", fake_llm),
+    ):
+        out = chain_mod.conditional_generate({"question": "How is hypertension diagnosed?"})
+
+    assert len(captured_prompts) == 1
+    prompt_str = captured_prompts[0]
+    assert "Hypertension is diagnosed at >=140/90 mmHg." in prompt_str
+    assert "SECRET_WEAK_TEXT" not in prompt_str
+    assert "SECRET_INCIDENTAL_TEXT" not in prompt_str
+    assert "SECRET_ZERO_TEXT" not in prompt_str
+
+    assert "Medical information disclaimer" in out["response"]
+    assert out["sources"] == [{"title": "WHO Hypertension", "url": "https://who.int/hypertension"}]
+
+
+def test_hybrid_rejected_evidence_prevents_llm_call_and_clears_sources(monkeypatch):
+    monkeypatch.setenv("RAG_RETRIEVAL_MODE", "hybrid")
+
+    # Even with near-max RRF score (0.0323), weak dense + incidental BM25 must reject
+    ood_cand = _make_hybrid_cand(
+        "who_cardio_007",
+        "Open operations in central health systems.",
+        dense_sim=0.5185,
+        bm25_score=18.9459,
+        rrf_score=0.032266,
+        dense_rank=1,
+        bm25_rank=1,
+        title="WHO Cardiovascular",
+        url="https://who.int/cardio",
+    )
+    mock_retriever = MagicMock()
+    mock_retriever.retrieve.return_value = [ood_cand]
+    spy_llm = MagicMock()
+
+    with (
+        patch.object(chain_mod, "get_hybrid_retriever", return_value=mock_retriever),
+        patch.object(chain_mod, "llm", spy_llm),
+    ):
+        out = chain_mod.conditional_generate({"question": "How do central bank open market operations work?"})
+
+    assert spy_llm.invoke.call_count == 0
+    assert "don't have enough relevant information" in out["response"].lower()
+    assert out["sources"] == []
+
+
+def test_source_extraction_parity_legacy_vs_hybrid(monkeypatch):
+    doc1 = Document(page_content="Diabetes involves elevated glucose.", metadata={"title": "WHO Diabetes", "url": "https://who.int/dm"})
+    doc1_dup = Document(page_content="More diabetes guidance.", metadata={"title": "WHO Diabetes Duplicate", "url": "https://who.int/dm"})
+    doc2 = Document(page_content="Cardiovascular guidelines.", metadata={"topic": "Cardiovascular Diseases"})
+
+    # Legacy mode
+    mock_vs = MagicMock()
+    mock_vs.similarity_search_with_score.return_value = [(doc1, 0.4), (doc1_dup, 0.5), (doc2, 0.6)]
+    with (
+        patch("src.rag.vector_store.get_vector_store", return_value=mock_vs),
+        patch.object(chain_mod, "llm", _mock_llm_returning(["Diabetes involves elevated glucose."])),
+    ):
+        leg_out = chain_mod.conditional_generate({"question": "What is diabetes?"})
+
+    assert leg_out["sources"] == [
+        {"title": "WHO Diabetes", "url": "https://who.int/dm"},
+        {"title": "Cardiovascular Diseases", "url": ""},
+    ]
+
+    # Hybrid mode
+    monkeypatch.setenv("RAG_RETRIEVAL_MODE", "hybrid")
+    mock_retriever = MagicMock()
+    mock_retriever.retrieve.return_value = [
+        _make_hybrid_cand("c1", doc1.page_content, dense_sim=0.80, title="WHO Diabetes", url="https://who.int/dm"),
+        {
+            "rank": 2,
+            "chunk_id": "c2",
+            "rrf_score": 0.02,
+            "dense_rank": 2,
+            "bm25_rank": None,
+            "dense_similarity": 0.75,
+            "bm25_score": None,
+            "document": doc2,
+        },
+    ]
+    with (
+        patch.object(chain_mod, "get_hybrid_retriever", return_value=mock_retriever),
+        patch.object(chain_mod, "llm", _mock_llm_returning(["Diabetes involves elevated glucose."])),
+    ):
+        hyb_out = chain_mod.conditional_generate({"question": "What is diabetes?"})
+
+    assert hyb_out["sources"] == leg_out["sources"]
+
+
+# ---------------------------------------------------------------------------
+# 4. Safety Routing, Guardrails, Reformulation & Conversation History
+# ---------------------------------------------------------------------------
+
+def test_emergency_and_oos_routes_bypass_retrieval_in_hybrid_mode(monkeypatch):
+    monkeypatch.setenv("RAG_RETRIEVAL_MODE", "hybrid")
+    mock_retriever = MagicMock()
+
+    with (
+        patch.object(graph_mod, "llm", _mock_llm_returning(["emergency", "out-of-scope"])),
+        patch.object(chain_mod, "get_hybrid_retriever", return_value=mock_retriever) as spy_get_hybrid,
+    ):
+        emg_state = graph_mod.app.invoke({"query": "My father has severe chest pain!", "chat_history": []})
+        oos_state = graph_mod.app.invoke({"query": "Should I take 20mg lisinopril tonight?", "chat_history": []})
+
+    assert emg_state["route"] == "emergency"
+    assert "medical emergency" in emg_state["response"].lower()
+    assert emg_state["sources"] == []
+
+    assert oos_state["route"] == "out-of-scope"
+    assert "cannot provide personalized medical advice" in oos_state["response"].lower()
+    assert oos_state["sources"] == []
+
+    assert spy_get_hybrid.call_count == 0
+    assert mock_retriever.retrieve.call_count == 0
+
+
+def test_output_guardrail_remains_active_in_hybrid_mode(monkeypatch):
+    monkeypatch.setenv("RAG_RETRIEVAL_MODE", "hybrid")
+    mock_retriever = MagicMock()
+    mock_retriever.retrieve.return_value = [
+        _make_hybrid_cand(
+            "who_asthma_002",
+            "Albuterol bronchodilator overview.",
+            dense_sim=0.82,
+            bm25_score=25.0,
+        )
+    ]
+
+    with (
+        patch.object(chain_mod, "get_hybrid_retriever", return_value=mock_retriever),
+        patch.object(chain_mod, "llm", _mock_llm_returning(["You should take 50mg albuterol daily."])),
+    ):
+        out = chain_mod.conditional_generate({"question": "What does guidelines say about albuterol?"})
+
+    assert "blocked because it contains specific medication dosages" in out["response"]
+    assert out["sources"] == []
+
+
+def test_multi_turn_history_reformulation_and_fallback_via_chat_api(monkeypatch):
+    monkeypatch.setenv("RAG_RETRIEVAL_MODE", "hybrid")
+
+    captured_queries = []
+
+    def _mock_retrieve(query, top_k=5):
+        captured_queries.append(query)
+        if "python" in query.lower():
+            return [
+                _make_hybrid_cand(
+                    "ood_chunk",
+                    "Cardiac guidelines.",
+                    dense_sim=0.49,
+                    bm25_score=11.0,
+                )
+            ]
+        return [
+            _make_hybrid_cand(
+                "who_asthma_001",
+                "Asthma symptoms in children include coughing and wheezing.",
+                dense_sim=0.81,
+                bm25_score=26.0,
+                title="WHO Asthma",
+                url="https://who.int/asthma",
+            )
+        ]
+
+    mock_retriever = MagicMock()
+    mock_retriever.retrieve.side_effect = _mock_retrieve
+
+    # Turn 1 (no history -> no reformulate LLM call): router -> RAG llm
+    # Turn 2 (history exists): router -> reformulate LLM -> RAG llm
+    # Turn 3 (OOD, history exists): router -> reformulate LLM -> rejected by gate (no RAG llm call)
+    graph_replies = iter([
+        "general-info",                                     # Turn 1 route
+        "general-info",                                     # Turn 2 route
+        "What are common symptoms of asthma in children?",  # Turn 2 reformulation
+        "general-info",                                     # Turn 3 route
+        "How do Python async coroutines work?",             # Turn 3 reformulation
+    ])
+    chain_replies = iter([
+        "Common symptoms of asthma include coughing and wheezing.",  # Turn 1 RAG
+        "In children, asthma commonly presents with coughing and wheezing.",  # Turn 2 RAG
+    ])
+
+    mock_graph_llm = RunnableLambda(lambda _in: AIMessage(content=next(graph_replies)))
+    mock_chain_llm = RunnableLambda(lambda _in: AIMessage(content=next(chain_replies)))
+
+    client = TestClient(main_mod.app)
+    with (
+        patch.object(graph_mod, "llm", mock_graph_llm),
+        patch.object(chain_mod, "llm", mock_chain_llm),
+        patch.object(chain_mod, "get_hybrid_retriever", return_value=mock_retriever),
+    ):
+        r1 = client.post("/chat", json={"message": "What are common symptoms of asthma?", "conversation_id": "conv-1"})
+        r2 = client.post("/chat", json={"message": "What about children?", "conversation_id": "conv-1"})
+        r3 = client.post("/chat", json={"message": "How do Python async coroutines work?", "conversation_id": "conv-1"})
+
+    assert r1.status_code == 200
+    assert r2.status_code == 200
+    assert r3.status_code == 200
+
+    assert captured_queries == [
+        "What are common symptoms of asthma?",
+        "What are common symptoms of asthma in children?",
+        "How do Python async coroutines work?",
+    ]
+    # Reformulated follow-up preserved clinical entity 'asthma' + qualifier 'children'
+    assert "asthma" in captured_queries[1].lower()
+    assert "children" in captured_queries[1].lower()
+
+    j1, j2, j3 = r1.json(), r2.json(), r3.json()
+    assert j1["sources"] == [{"title": "WHO Asthma", "url": "https://who.int/asthma"}]
+    assert j2["sources"] == [{"title": "WHO Asthma", "url": "https://who.int/asthma"}]
+    assert j3["sources"] == []
+    assert "don't have enough relevant information" in j3["answer"].lower()
+
+    # Conversation history retained across all 3 turns (6 messages <= max 8)
+    assert len(main_mod.conversations["conv-1"]) == 6
+
+
+# ---------------------------------------------------------------------------
+# 5. Singleton Caching & Thread-Safe Concurrent Initialization
+# ---------------------------------------------------------------------------
+
+def test_repeated_requests_reuse_singleton_and_thread_safe_init(monkeypatch):
+    monkeypatch.setenv("RAG_RETRIEVAL_MODE", "hybrid")
+
+    created_instances = []
+
+    def _slow_factory():
+        time.sleep(0.05)
+        inst = MagicMock(name="HybridSingleton")
+        created_instances.append(inst)
+        return inst
+
+    with patch("src.rag.hybrid_retriever.HybridRRFRetriever.from_existing_indexes", side_effect=_slow_factory) as spy_factory:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+            results = list(pool.map(lambda _: chain_mod.get_hybrid_retriever(), range(12)))
+            gates = list(pool.map(lambda _: chain_mod.get_evidence_gate(), range(12)))
+
+        # Additional sequential calls also reuse cached instance
+        again_1 = chain_mod.get_hybrid_retriever()
+        again_2 = chain_mod.get_hybrid_retriever()
+        gate_1 = chain_mod.get_evidence_gate()
+        gate_2 = chain_mod.get_evidence_gate()
+
+    assert spy_factory.call_count == 1
+    assert len({id(r) for r in results + [again_1, again_2]}) == 1
+    assert len({id(g) for g in gates + [gate_1, gate_2]}) == 1
+    assert isinstance(gate_1, EvidenceGate)
+
+
+# ---------------------------------------------------------------------------
+# 6. Mode-Aware /test-chroma, Error Classification & Failure Recovery
+# ---------------------------------------------------------------------------
+
+def test_test_chroma_mode_aware_legacy_vs_hybrid_vs_invalid(monkeypatch):
+    client = TestClient(main_mod.app)
+
+    # 1. Default -> legacy only
+    mock_vs = MagicMock()
+    mock_vs.similarity_search.return_value = [Document(page_content="Asthma doc")]
+    with (
+        patch("src.rag.vector_store.get_vector_store", return_value=mock_vs) as spy_vs,
+        patch.object(chain_mod, "get_hybrid_retriever") as spy_hyb,
+    ):
+        resp_leg = client.get("/test-chroma")
+    assert resp_leg.status_code == 200
+    assert resp_leg.json() == {"status": "ok", "mode": "legacy", "docs_count": 1}
+    assert spy_vs.call_count == 1
+    assert spy_hyb.call_count == 0
+
+    # 2. Hybrid -> hybrid only (never initializes MiniLM vector_store)
+    monkeypatch.setenv("RAG_RETRIEVAL_MODE", "hybrid")
+    mock_hyb = MagicMock()
+    mock_hyb.get_documents.return_value = [Document(page_content="Asthma hybrid doc")]
+    with (
+        patch("src.rag.vector_store.get_vector_store") as spy_vs_2,
+        patch.object(chain_mod, "get_hybrid_retriever", return_value=mock_hyb) as spy_hyb_2,
+    ):
+        resp_hyb = client.get("/test-chroma")
+    assert resp_hyb.status_code == 200
+    assert resp_hyb.json() == {"status": "ok", "mode": "hybrid", "docs_count": 1}
+    assert spy_hyb_2.call_count == 1
+    assert spy_vs_2.call_count == 0
+
+    # 3. Invalid mode -> structured 500 configuration_error without initializing either backend
+    monkeypatch.setenv("RAG_RETRIEVAL_MODE", "unsupported")
+    with (
+        patch("src.rag.vector_store.get_vector_store") as spy_vs_3,
+        patch.object(chain_mod, "get_hybrid_retriever") as spy_hyb_3,
+    ):
+        resp_bad_probe = client.get("/test-chroma")
+        resp_bad_chat = client.post("/chat", json={"message": "What is asthma?", "conversation_id": "c-bad"})
+    assert resp_bad_probe.status_code == 500
+    assert resp_bad_probe.json()["status"] == "error"
+    assert resp_bad_probe.json()["error_type"] == "configuration_error"
+    assert "Invalid RAG_RETRIEVAL_MODE" in resp_bad_probe.json()["message"]
+
+    assert resp_bad_chat.status_code == 500
+    assert resp_bad_chat.json()["error_type"] == "configuration_error"
+    assert "Invalid RAG_RETRIEVAL_MODE" in resp_bad_chat.json()["detail"]
+    assert spy_vs_3.call_count == 0
+    assert spy_hyb_3.call_count == 0
+
+
+def test_error_classification_and_init_failure_recovery(monkeypatch):
+    """
+    Distinguishes configuration errors (500) from initialization (503) and retrieval (503) failures,
+    never turns genuine retrieval failures into fallback answers, and recovers singleton cache after failure.
+    """
+    monkeypatch.setenv("RAG_RETRIEVAL_MODE", "hybrid")
+    client = TestClient(main_mod.app)
+
+    # 1. Initialization failure -> HTTP 503 initialization_error, singleton remains None, retries cleanly
+    mock_ok_retriever = MagicMock()
+    mock_ok_retriever.get_documents.return_value = [Document(page_content="Recovered doc")]
+
+    with patch(
+        "src.rag.hybrid_retriever.HybridRRFRetriever.from_existing_indexes",
+        side_effect=[RuntimeError("index corrupted"), mock_ok_retriever],
+    ):
+        with pytest.raises(BackendInitializationError):
+            chain_mod.get_hybrid_retriever()
+        assert chain_mod._hybrid_retriever is None
+
+        # Next attempt recovers cleanly
+        recovered = chain_mod.get_hybrid_retriever()
+        assert recovered is mock_ok_retriever
+
+    chain_mod._hybrid_retriever = None
+    with (
+        patch.object(graph_mod, "llm", _mock_llm_returning(["general-info"])),
+        patch(
+            "src.rag.hybrid_retriever.HybridRRFRetriever.from_existing_indexes",
+            side_effect=FileNotFoundError("bm25 missing"),
+        ),
+    ):
+        resp_init_probe = client.get("/test-chroma")
+        resp_init_chat = client.post("/chat", json={"message": "What is asthma?", "conversation_id": "c-init-err"})
+
+    assert resp_init_probe.status_code == 503
+    assert resp_init_probe.json()["error_type"] == "initialization_error"
+    assert resp_init_chat.status_code == 503
+    assert resp_init_chat.json()["error_type"] == "initialization_error"
+
+    # 2. Retrieval failure -> HTTP 503 retrieval_error (never converted to ChatResponse fallback)
+    broken_retriever = MagicMock()
+    broken_retriever.retrieve.side_effect = RuntimeError("chroma query temporarily unavailable")
+    broken_retriever.get_documents.side_effect = RuntimeError("chroma query temporarily unavailable")
+
+    with (
+        patch.object(graph_mod, "llm", _mock_llm_returning(["general-info"])),
+        patch.object(chain_mod, "get_hybrid_retriever", return_value=broken_retriever),
+    ):
+        resp_ret_probe = client.get("/test-chroma")
+        resp_ret_chat = client.post("/chat", json={"message": "What is asthma?", "conversation_id": "c-ret-err"})
+
+    assert resp_ret_probe.status_code == 503
+    assert resp_ret_probe.json()["error_type"] == "retrieval_error"
+    assert resp_ret_chat.status_code == 503
+    assert resp_ret_chat.json()["error_type"] == "retrieval_error"
+
+
+# ---------------------------------------------------------------------------
+# 7. Query Reformulation Hardening & Hybrid "I don't know" Fallback
+# ---------------------------------------------------------------------------
+
+def test_reformulate_query_empty_whitespace_and_valid_rewrites(monkeypatch):
+    """Empty or whitespace rewrites fall back cleanly to original query while preserving history."""
+    monkeypatch.setenv("RAG_RETRIEVAL_MODE", "hybrid")
+    prior_history = [
+        {"role": "user", "content": "What are symptoms of asthma?"},
+        {"role": "assistant", "content": "Coughing and wheezing."},
+    ]
+
+    # Empty & whitespace LLM outputs -> fallback to original query
+    for blank_reply in ["", "   \n\t  "]:
+        with patch.object(graph_mod, "llm", _mock_llm_returning([blank_reply])):
+            out = graph_mod.reformulate_query({"query": "What about children?", "chat_history": prior_history})
+        assert out["reformulated_query"] == "What about children?"
+
+    # Valid rewrite -> uses trimmed rewrite while leaving original query & history intact
+    with patch.object(graph_mod, "llm", _mock_llm_returning(["  What are asthma symptoms in children?  "])):
+        snapshot_history = list(prior_history)
+        out_valid = graph_mod.reformulate_query({"query": "What about children?", "chat_history": prior_history})
+    assert out_valid["reformulated_query"] == "What are asthma symptoms in children?"
+    assert prior_history == snapshot_history
+
+    # Belt-and-suspenders guard in handle_general_info if state contains whitespace reformulated_query
+    captured_queries = []
+    mock_retriever = MagicMock()
+
+    def _rec_retrieve(query, top_k=5):
+        captured_queries.append(query)
+        return [_make_hybrid_cand("c1", "Asthma symptoms in children.", dense_sim=0.81, bm25_score=25.0)]
+
+    mock_retriever.retrieve.side_effect = _rec_retrieve
+    with (
+        patch.object(chain_mod, "get_hybrid_retriever", return_value=mock_retriever),
+        patch.object(chain_mod, "llm", _mock_llm_returning(["Asthma affects children via airway inflammation."])),
+    ):
+        res = graph_mod.handle_general_info({
+            "query": "What about children?",
+            "reformulated_query": "   ",
+            "chat_history": prior_history,
+        })
+    assert captured_queries == ["What about children?"]
+    assert "airway inflammation" in res["response"]
+
+
+def test_hybrid_i_dont_know_fallback_clears_sources(monkeypatch):
+    monkeypatch.setenv("RAG_RETRIEVAL_MODE", "hybrid")
+    mock_retriever = MagicMock()
+    mock_retriever.retrieve.return_value = [
+        _make_hybrid_cand("c1", "Hypertension overview.", dense_sim=0.78, bm25_score=22.0)
+    ]
+
+    with (
+        patch.object(chain_mod, "get_hybrid_retriever", return_value=mock_retriever),
+        patch.object(chain_mod, "llm", _mock_llm_returning(["I don't know."])),
+    ):
+        out = chain_mod.conditional_generate({"question": "Does guideline X apply?"})
+
+    assert "don't have enough relevant information" in out["response"].lower()
+    assert out["sources"] == []
+
+
+# ---------------------------------------------------------------------------
+# 8. Real Non-Destructive Hybrid Integration Tests (Disk Indexes + EvidenceGate)
+# ---------------------------------------------------------------------------
+
+def test_real_hybrid_pipeline_clinical_and_ood_non_destructive(monkeypatch):
+    """
+    Exercises the real persisted `clinical_guidelines_v2` Chroma collection, `bm25_index.pkl`,
+    `HybridRRFRetriever`, and `EvidenceGate` together in hybrid mode (only LLM calls mocked).
+    """
+    monkeypatch.setenv("RAG_RETRIEVAL_MODE", "hybrid")
+
+    captured_prompts = []
+
+    def _capture_llm(prompt_val):
+        captured_prompts.append(str(prompt_val))
+        return AIMessage(content="Asthma commonly causes coughing, wheezing, and shortness of breath.")
+
+    with patch.object(chain_mod, "llm", RunnableLambda(_capture_llm)):
+        clin_res = chain_mod.conditional_generate({"question": "What are the common symptoms of asthma?"})
+        ood_res = chain_mod.conditional_generate({
+            "question": "What is the difference between async coroutines and threads in Python?"
+        })
+
+    # 1. Clinical query accepted -> only accepted docs in prompt, non-empty real sources with title & url
+    assert len(captured_prompts) == 1
+    assert "asthma" in captured_prompts[0].lower()
+    assert "Medical information disclaimer" in clin_res["response"]
+    assert len(clin_res["sources"]) >= 1
+    assert all(isinstance(s.get("title"), str) and s["title"] for s in clin_res["sources"])
+    assert any(isinstance(s.get("url"), str) and s["url"].startswith("http") for s in clin_res["sources"])
+
+    # 2. OOD query rejected by real EvidenceGate -> LLM NOT called again, safe fallback & empty sources
+    assert len(captured_prompts) == 1
+    assert "don't have enough relevant information" in ood_res["response"].lower()
+    assert ood_res["sources"] == []
+
+    # 3. Live /test-chroma probes selected Hybrid backend cleanly
+    client = TestClient(main_mod.app)
+    probe = client.get("/test-chroma")
+    assert probe.status_code == 200
+    assert probe.json() == {"status": "ok", "mode": "hybrid", "docs_count": 1}

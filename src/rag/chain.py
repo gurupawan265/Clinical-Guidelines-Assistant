@@ -1,16 +1,23 @@
 """
 Basic retrieval-augmented generation (RAG) chain.
 """
-import re
-from langchain_core.prompts import PromptTemplate
-from langchain_core.runnables import Runnable, RunnablePassthrough, RunnableLambda
-from langchain_core.output_parsers import StrOutputParser
-from src.rag.vector_store import get_retriever, get_embeddings_model, get_vector_store, CHROMA_DB_DIR
-from langchain_chroma import Chroma
-
-from langchain_groq import ChatGroq
 import os
+import re
+import threading
+import time
+from typing import Any, Optional
+
 from dotenv import load_dotenv
+from langchain_core.output_parsers import StrOutputParser
+from langchain_core.prompts import PromptTemplate
+from langchain_core.runnables import Runnable, RunnableLambda, RunnablePassthrough
+from langchain_groq import ChatGroq
+
+from src.config import (
+    BackendInitializationError,
+    BackendRetrievalError,
+    get_rag_retrieval_mode,
+)
 
 load_dotenv()
 
@@ -47,38 +54,163 @@ prompt = PromptTemplate.from_template(PROMPT_TEMPLATE)
 RELEVANCE_THRESHOLD = 1.2  # L2 distance: lower is better.
 DISCLAIMER = "\n\n**Medical information disclaimer:** This response is for general informational purposes only and is not a substitute for professional medical advice, diagnosis, or treatment."
 
-import time
+HYBRID_RETRIEVAL_TOP_K = 5
 
-def retrieve_and_gate(query: str) -> dict:
+_hybrid_retriever: Optional[Any] = None
+_evidence_gate: Optional[Any] = None
+_hybrid_init_lock = threading.RLock()
+_torch_configured = False
+_torch_config_lock = threading.Lock()
+
+
+def _ensure_torch_runtime_bounds() -> None:
+    """Applies PyTorch single-thread CPU limits before loading any embedding model."""
+    global _torch_configured
+    if _torch_configured:
+        return
+    with _torch_config_lock:
+        if _torch_configured:
+            return
+        import torch
+
+        torch.set_num_threads(1)
+        try:
+            torch.set_num_interop_threads(1)
+        except RuntimeError:
+            pass
+        torch.set_grad_enabled(False)
+        _torch_configured = True
+
+
+def get_hybrid_retriever():
+    """Returns the cached, thread-safe HybridRRFRetriever singleton for hybrid mode."""
+    global _hybrid_retriever
+    if _hybrid_retriever is None:
+        with _hybrid_init_lock:
+            if _hybrid_retriever is None:
+                _ensure_torch_runtime_bounds()
+                from src.rag.hybrid_retriever import HybridRRFRetriever
+
+                print("[RAG] Initializing HybridRRFRetriever (BGE + BM25)...")
+                t0 = time.time()
+                try:
+                    _hybrid_retriever = HybridRRFRetriever.from_existing_indexes()
+                except Exception as e:
+                    raise BackendInitializationError(
+                        f"Failed to initialize HybridRRFRetriever: {e}"
+                    ) from e
+                print(f"[RAG] HybridRRFRetriever initialized in {time.time() - t0:.2f} seconds")
+    return _hybrid_retriever
+
+
+def get_evidence_gate():
+    """Returns the cached, thread-safe EvidenceGate singleton for hybrid mode."""
+    global _evidence_gate
+    if _evidence_gate is None:
+        with _hybrid_init_lock:
+            if _evidence_gate is None:
+                from src.rag.evidence_gate import EvidenceGate
+
+                try:
+                    _evidence_gate = EvidenceGate()
+                except Exception as e:
+                    raise BackendInitializationError(
+                        f"Failed to initialize EvidenceGate: {e}"
+                    ) from e
+    return _evidence_gate
+
+
+def _retrieve_and_gate_legacy(query: str) -> dict:
     """
-    Performs similarity search with scores.
-    If the best score > RELEVANCE_THRESHOLD, returns a rejection flag.
-    Otherwise, formats and returns the context.
+    Legacy MiniLM similarity search with L2 relevance threshold.
+    Preserves existing baseline behavior unchanged.
     """
+    from src.rag.vector_store import get_vector_store
+
     t_open_start = time.time()
-    vectorstore = get_vector_store()
+    try:
+        vectorstore = get_vector_store()
+    except Exception as e:
+        raise BackendInitializationError(
+            f"Failed to initialize legacy vector store: {e}"
+        ) from e
     t_open_end = time.time()
     print(f"[RAG] Vectorstore retrieved/opened in {t_open_end - t_open_start:.2f} seconds")
 
     t_ret_start = time.time()
-    docs_and_scores = vectorstore.similarity_search_with_score(query, k=4)
+    try:
+        docs_and_scores = vectorstore.similarity_search_with_score(query, k=4)
+    except Exception as e:
+        raise BackendRetrievalError(
+            f"Legacy vector store retrieval failed: {e}"
+        ) from e
     t_ret_end = time.time()
     print(f"[RAG] Retrieval completed in {t_ret_end - t_ret_start:.2f} seconds")
-    
+
     print(f"\n[Gate] Scores for '{query}':")
     for doc, score in docs_and_scores:
         print(f"  -> Score: {score:.4f} | {doc.page_content[:40].replace(chr(10), ' ')}...")
-        
+
     best_score = docs_and_scores[0][1] if docs_and_scores else float('inf')
     if best_score > RELEVANCE_THRESHOLD:
         print(f"[Gate] Best score {best_score:.4f} exceeds threshold {RELEVANCE_THRESHOLD}. Rejecting.")
         return {"context": "GATE_REJECTED", "docs": []}
-        
+
     formatted_texts = []
-    for i, (doc, _) in enumerate(docs_and_scores, 1):
+    for _, (doc, _) in enumerate(docs_and_scores, 1):
         content = doc.page_content.strip()
         formatted_texts.append(content)
-    return {"context": "\n\n".join(formatted_texts), "docs": [d for d, s in docs_and_scores]}
+    return {"context": "\n\n".join(formatted_texts), "docs": [d for d, _ in docs_and_scores]}
+
+
+def _retrieve_and_gate_hybrid(query: str) -> dict:
+    """
+    Hybrid RRF retrieval (BGE Dense + BM25 Sparse) followed by calibrated EvidenceGate.
+    Only documents from `accepted_candidates` reach generation and source extraction.
+    """
+    t_open_start = time.time()
+    retriever = get_hybrid_retriever()
+    gate = get_evidence_gate()
+    t_open_end = time.time()
+    print(f"[RAG] Hybrid retriever retrieved/ready in {t_open_end - t_open_start:.2f} seconds")
+
+    t_ret_start = time.time()
+    try:
+        candidates = retriever.retrieve(query, top_k=HYBRID_RETRIEVAL_TOP_K)
+    except Exception as e:
+        raise BackendRetrievalError(
+            f"Hybrid retrieval failed: {e}"
+        ) from e
+    gate_result = gate.evaluate(query, candidates)
+    t_ret_end = time.time()
+    print(f"[RAG] Hybrid retrieval + gate completed in {t_ret_end - t_ret_start:.2f} seconds")
+
+    sig = gate_result.signals
+    print(
+        f"\n[Gate:hybrid] Query='{query}' accepted={gate_result.accepted} "
+        f"reason={gate_result.reason} max_dense={sig.get('max_dense_similarity')} "
+        f"max_bm25={sig.get('max_bm25_score')} accepted={len(gate_result.accepted_candidates)} "
+        f"rejected={len(gate_result.rejected_candidates)} malformed={sig.get('malformed_candidates')}"
+    )
+
+    if not gate_result.accepted or not gate_result.accepted_candidates:
+        print(f"[Gate:hybrid] Rejecting query ({gate_result.reason}).")
+        return {"context": "GATE_REJECTED", "docs": []}
+
+    accepted_docs = [cand["document"] for cand in gate_result.accepted_candidates]
+    formatted_texts = [doc.page_content.strip() for doc in accepted_docs]
+    return {"context": "\n\n".join(formatted_texts), "docs": accepted_docs}
+
+
+def retrieve_and_gate(query: str) -> dict:
+    """
+    Dispatches retrieval and evidence gating based on `RAG_RETRIEVAL_MODE` (`legacy` | `hybrid`).
+    Defaults to `legacy`; rejects invalid values with `ValueError`.
+    """
+    mode = get_rag_retrieval_mode()
+    if mode == "hybrid":
+        return _retrieve_and_gate_hybrid(query)
+    return _retrieve_and_gate_legacy(query)
 
 def output_guardrail(text: str) -> str:
     dosage_pattern = r'\d+\.?\d*\s*(mg|mcg|ml|g|units|iu)\b'

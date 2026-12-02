@@ -142,11 +142,14 @@ def reformulate_query(state: AgentState):
         "chat_history": history_str, 
         "query": state["query"]
     }).strip()
+    if not rewritten:
+        return {"reformulated_query": state["query"]}
     return {"reformulated_query": rewritten}
 
 def handle_general_info(state: AgentState):
     chain = get_rag_chain()
-    req_query = state.get("reformulated_query", state["query"])
+    raw_ref = state.get("reformulated_query")
+    req_query = raw_ref.strip() if isinstance(raw_ref, str) and raw_ref.strip() else state["query"]
     result = chain.invoke(req_query)
     return {"response": result["response"], "sources": result["sources"]}
 

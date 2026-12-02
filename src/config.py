@@ -72,6 +72,40 @@ EVIDENCE_GATE_BM25_LEXICAL_FLOOR = 20.0
 EVIDENCE_GATE_MIN_MEANINGFUL_TOKENS = 2
 EVIDENCE_GATE_MIN_MEANINGFUL_RATIO = 0.40
 
+# Production Retrieval Mode Feature Flag (Phase 2.5 - Step 3)
+RAG_RETRIEVAL_MODE_ENV_VAR = "RAG_RETRIEVAL_MODE"
+DEFAULT_RAG_RETRIEVAL_MODE = "legacy"
+VALID_RAG_RETRIEVAL_MODES = ("legacy", "hybrid")
+
+
+class ConfigurationError(ValueError):
+    """Raised when production retrieval configuration is invalid."""
+
+
+class BackendInitializationError(Exception):
+    """Raised when the selected retrieval backend or index fails to initialize."""
+
+
+class BackendRetrievalError(Exception):
+    """Raised when a retrieval backend fails during query execution."""
+
+
+def get_rag_retrieval_mode() -> str:
+    """
+    Resolves and validates `RAG_RETRIEVAL_MODE` (`legacy` or `hybrid`).
+    Defaults to `'legacy'` only when unset; raises `ConfigurationError` on invalid values.
+    """
+    raw_value = os.environ.get(RAG_RETRIEVAL_MODE_ENV_VAR)
+    if raw_value is None:
+        return DEFAULT_RAG_RETRIEVAL_MODE
+    normalized = raw_value.strip().lower()
+    if normalized not in VALID_RAG_RETRIEVAL_MODES:
+        raise ConfigurationError(
+            f"Invalid {RAG_RETRIEVAL_MODE_ENV_VAR}={raw_value!r}. "
+            f"Must be one of {VALID_RAG_RETRIEVAL_MODES}."
+        )
+    return normalized
+
 # Canonical topic-to-domain mapping (8 clinical domains)
 TOPIC_TO_DOMAIN_MAP = {
     # Cardiovascular diseases

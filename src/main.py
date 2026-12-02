@@ -10,12 +10,19 @@ load_dotenv(find_dotenv())
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from typing import List, Dict
 import uvicorn
 import traceback
 
 from src.agent.graph import app as workflow_app
+from src.config import (
+    BackendInitializationError,
+    BackendRetrievalError,
+    ConfigurationError,
+    get_rag_retrieval_mode,
+)
 
 app = FastAPI(title="Clinical Guidelines Assistant API")
 
@@ -73,18 +80,59 @@ def test_groq():
 @app.get("/test-chroma")
 def test_chroma():
     try:
-        from src.rag.vector_store import get_vector_store
-        vs = get_vector_store()
-        docs = vs.similarity_search("asthma", k=1)
-        return {"status": "ok", "docs_count": len(docs)}
+        mode = get_rag_retrieval_mode()
+    except ConfigurationError as e:
+        return JSONResponse(
+            status_code=500,
+            content={"status": "error", "error_type": "configuration_error", "message": str(e)},
+        )
+
+    try:
+        if mode == "hybrid":
+            from src.rag.chain import get_hybrid_retriever
+
+            retriever = get_hybrid_retriever()
+        else:
+            from src.rag.vector_store import get_vector_store
+
+            vs = get_vector_store()
+    except (BackendInitializationError, FileNotFoundError) as e:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "error", "error_type": "initialization_error", "message": str(e)},
+        )
     except Exception as e:
-        return {"status": "error", "message": str(e)}
+        return JSONResponse(
+            status_code=503,
+            content={"status": "error", "error_type": "initialization_error", "message": str(e)},
+        )
+
+    try:
+        if mode == "hybrid":
+            docs = retriever.get_documents("asthma", top_k=1)
+        else:
+            docs = vs.similarity_search("asthma", k=1)
+        return {"status": "ok", "mode": mode, "docs_count": len(docs)}
+    except (BackendRetrievalError, Exception) as e:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "error", "error_type": "retrieval_error", "message": str(e)},
+        )
+
 
 @app.post("/chat", response_model=ChatResponse)
 def chat_endpoint(req: ChatRequest):
     if not req.message or not req.conversation_id:
         raise HTTPException(status_code=400, detail="message and conversation_id are required")
-    
+
+    try:
+        get_rag_retrieval_mode()
+    except ConfigurationError as e:
+        return JSONResponse(
+            status_code=500,
+            content={"error_type": "configuration_error", "detail": str(e)},
+        )
+
     # Retrieve existing history
     chat_history = conversations.get(req.conversation_id, [])
     
@@ -94,6 +142,21 @@ def chat_endpoint(req: ChatRequest):
             "query": req.message,
             "chat_history": chat_history
         })
+    except ConfigurationError as e:
+        return JSONResponse(
+            status_code=500,
+            content={"error_type": "configuration_error", "detail": str(e)},
+        )
+    except (BackendInitializationError, FileNotFoundError) as e:
+        return JSONResponse(
+            status_code=503,
+            content={"error_type": "initialization_error", "detail": str(e)},
+        )
+    except BackendRetrievalError as e:
+        return JSONResponse(
+            status_code=503,
+            content={"error_type": "retrieval_error", "detail": str(e)},
+        )
     except RuntimeError as e:
         if "temporarily unavailable" in str(e):
             return ChatResponse(
@@ -103,11 +166,17 @@ def chat_endpoint(req: ChatRequest):
             )
         print(f"[ERROR] Workflow RuntimeError: {e}")
         traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"Internal Server Error: {str(e)}")
+        return JSONResponse(
+            status_code=500,
+            content={"error_type": "internal_error", "detail": f"Internal Server Error: {str(e)}"},
+        )
     except Exception as e:
         print(f"[ERROR] Workflow Exception: {e}")
         traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"Internal Server Error: {str(e)}")
+        return JSONResponse(
+            status_code=500,
+            content={"error_type": "internal_error", "detail": f"Internal Server Error: {str(e)}"},
+        )
     
     # Extract values from state
     answer = result.get("response", "No response generated.")
