@@ -120,6 +120,33 @@ def get_evidence_gate():
     return _evidence_gate
 
 
+def format_docs_for_context(docs) -> str:
+    """
+    Formats retrieved LangChain Documents with numbered source and section headers
+    so the LLM can distinguish chunk boundaries and attribute statements cleanly.
+    """
+    if not docs:
+        return ""
+
+    formatted_chunks = []
+    for idx, doc in enumerate(docs, start=1):
+        raw_meta = getattr(doc, "metadata", None)
+        meta = raw_meta if isinstance(raw_meta, dict) else {}
+
+        title = str(meta.get("title") or "").strip() or str(meta.get("topic") or "").strip() or "Clinical Guideline"
+        publisher = str(meta.get("publisher") or "").strip() or str(meta.get("source_name") or "").strip()
+        section = str(meta.get("section_path") or "").strip() or str(meta.get("section_title") or "").strip()
+
+        header = f"[Source {idx}] {title} ({publisher})" if publisher else f"[Source {idx}] {title}"
+        if section:
+            header = f"{header} | Section: {section}"
+
+        content = (getattr(doc, "page_content", None) or "").strip()
+        formatted_chunks.append(f"{header}\n{content}" if content else header)
+
+    return "\n\n---\n\n".join(formatted_chunks)
+
+
 def _retrieve_and_gate_legacy(query: str) -> dict:
     """
     Legacy MiniLM similarity search with L2 relevance threshold.
@@ -156,11 +183,8 @@ def _retrieve_and_gate_legacy(query: str) -> dict:
         print(f"[Gate] Best score {best_score:.4f} exceeds threshold {RELEVANCE_THRESHOLD}. Rejecting.")
         return {"context": "GATE_REJECTED", "docs": []}
 
-    formatted_texts = []
-    for _, (doc, _) in enumerate(docs_and_scores, 1):
-        content = doc.page_content.strip()
-        formatted_texts.append(content)
-    return {"context": "\n\n".join(formatted_texts), "docs": [d for d, _ in docs_and_scores]}
+    legacy_docs = [doc for doc, _ in docs_and_scores]
+    return {"context": format_docs_for_context(legacy_docs), "docs": legacy_docs}
 
 
 def _retrieve_and_gate_hybrid(query: str) -> dict:
@@ -198,8 +222,7 @@ def _retrieve_and_gate_hybrid(query: str) -> dict:
         return {"context": "GATE_REJECTED", "docs": []}
 
     accepted_docs = [cand["document"] for cand in gate_result.accepted_candidates]
-    formatted_texts = [doc.page_content.strip() for doc in accepted_docs]
-    return {"context": "\n\n".join(formatted_texts), "docs": accepted_docs}
+    return {"context": format_docs_for_context(accepted_docs), "docs": accepted_docs}
 
 
 def retrieve_and_gate(query: str) -> dict:

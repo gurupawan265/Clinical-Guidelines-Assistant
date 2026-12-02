@@ -153,7 +153,7 @@ def test_legacy_mode_initializes_only_legacy_vector_store(monkeypatch):
     ):
         # Default (unset -> legacy)
         res = chain_mod.retrieve_and_gate("What causes asthma?")
-        assert res["context"] == "Asthma causes wheezing and shortness of breath."
+        assert res["context"] == "[Source 1] WHO Asthma\nAsthma causes wheezing and shortness of breath."
         assert len(res["docs"]) == 1
         assert spy_vs.call_count == 1
         assert spy_hybrid.call_count == 0
@@ -346,6 +346,131 @@ def test_source_extraction_parity_legacy_vs_hybrid(monkeypatch):
         hyb_out = chain_mod.conditional_generate({"question": "What is diabetes?"})
 
     assert hyb_out["sources"] == leg_out["sources"]
+
+
+def test_format_docs_for_context_hybrid_legacy_and_ordering():
+    hybrid_doc = Document(
+        page_content="Original retrieved chunk text.",
+        metadata={
+            "title": "Diabetes",
+            "publisher": "World Health Organization",
+            "section_path": "Diabetes > Symptoms",
+        },
+    )
+    legacy_doc = Document(
+        page_content="Another retrieved chunk.",
+        metadata={"title": "Asthma", "source_name": "WHO"},
+    )
+
+    formatted = chain_mod.format_docs_for_context([hybrid_doc, legacy_doc])
+    expected = (
+        "[Source 1] Diabetes (World Health Organization) | Section: Diabetes > Symptoms\n"
+        "Original retrieved chunk text.\n\n"
+        "---\n\n"
+        "[Source 2] Asthma (WHO)\n"
+        "Another retrieved chunk."
+    )
+    assert formatted == expected
+    assert chain_mod.format_docs_for_context([]) == ""
+
+
+def test_format_docs_for_context_metadata_fallbacks():
+    topic_and_section_title_doc = Document(
+        page_content="Topic fallback text.",
+        metadata={"topic": "Hypertension", "section_title": "Diagnosis"},
+    )
+    empty_meta_doc = Document(page_content="Plain chunk without metadata.", metadata={})
+    none_meta_doc = Document(page_content="Chunk with missing metadata dict.")
+    none_meta_doc.metadata = None  # type: ignore[assignment]
+
+    formatted = chain_mod.format_docs_for_context(
+        [topic_and_section_title_doc, empty_meta_doc, none_meta_doc]
+    )
+    expected = (
+        "[Source 1] Hypertension | Section: Diagnosis\n"
+        "Topic fallback text.\n\n"
+        "---\n\n"
+        "[Source 2] Clinical Guideline\n"
+        "Plain chunk without metadata.\n\n"
+        "---\n\n"
+        "[Source 3] Clinical Guideline\n"
+        "Chunk with missing metadata dict."
+    )
+    assert formatted == expected
+
+
+def test_context_headers_preserve_gate_rejection_and_prompt_attribution(monkeypatch):
+    # Legacy gate rejection remains GATE_REJECTED
+    far_doc = Document(page_content="Unrelated chunk.", metadata={"title": "Asthma", "source_name": "WHO"})
+    mock_vs = MagicMock()
+    mock_vs.similarity_search_with_score.return_value = [(far_doc, 1.85)]
+    with patch("src.rag.vector_store.get_vector_store", return_value=mock_vs):
+        rejected = chain_mod.retrieve_and_gate("Completely unrelated question")
+    assert rejected == {"context": "GATE_REJECTED", "docs": []}
+
+    # Hybrid mode passes formatted headers (excluding EvidenceGate-rejected docs) to LLM prompt
+    monkeypatch.setenv("RAG_RETRIEVAL_MODE", "hybrid")
+    accepted_doc = Document(
+        page_content="Asthma involves airway narrowing and wheezing.",
+        metadata={
+            "chunk_id": "who_asthma_01",
+            "title": "Asthma",
+            "publisher": "World Health Organization",
+            "section_path": "Asthma > Overview",
+            "url": "https://who.int/asthma",
+        },
+    )
+    rejected_doc = Document(
+        page_content="SECRET_GATE_REJECTED_CONTENT",
+        metadata={
+            "chunk_id": "weak_doc_02",
+            "title": "Rejected Guideline",
+            "publisher": "Other Org",
+            "section_path": "Other > Section",
+            "url": "https://example.org/rejected",
+        },
+    )
+    mock_retriever = MagicMock()
+    mock_retriever.retrieve.return_value = [
+        {
+            "rank": 1,
+            "chunk_id": "who_asthma_01",
+            "rrf_score": 0.03,
+            "dense_rank": 1,
+            "bm25_rank": 1,
+            "dense_similarity": 0.82,
+            "bm25_score": 25.0,
+            "document": accepted_doc,
+        },
+        {
+            "rank": 2,
+            "chunk_id": "weak_doc_02",
+            "rrf_score": 0.01,
+            "dense_rank": 2,
+            "bm25_rank": None,
+            "dense_similarity": 0.45,
+            "bm25_score": None,
+            "document": rejected_doc,
+        },
+    ]
+
+    captured_prompts = []
+
+    def _capture_llm(prompt_val):
+        captured_prompts.append(str(prompt_val))
+        return AIMessage(content="Asthma causes wheezing due to airway inflammation.")
+
+    with (
+        patch.object(chain_mod, "get_hybrid_retriever", return_value=mock_retriever),
+        patch.object(chain_mod, "llm", RunnableLambda(_capture_llm)),
+    ):
+        out = chain_mod.conditional_generate({"question": "What is asthma?"})
+
+    assert len(captured_prompts) == 1
+    assert "[Source 1] Asthma (World Health Organization) | Section: Asthma > Overview" in captured_prompts[0]
+    assert "Rejected Guideline" not in captured_prompts[0]
+    assert "SECRET_GATE_REJECTED_CONTENT" not in captured_prompts[0]
+    assert out["sources"] == [{"title": "Asthma", "url": "https://who.int/asthma"}]
 
 
 # ---------------------------------------------------------------------------
