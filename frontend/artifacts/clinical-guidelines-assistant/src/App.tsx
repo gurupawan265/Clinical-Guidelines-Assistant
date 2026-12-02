@@ -21,6 +21,7 @@ import { MarkdownContent } from '@/components/markdown-content';
 import { Toaster } from '@/components/ui/toaster';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { type ChatRoute, type ChatSource, sendChatMessage } from '@/lib/api';
+import { topicCategories } from '@/lib/topics';
 import { Route, Switch, useLocation, Router as WouterRouter } from 'wouter';
 import NotFound from '@/pages/not-found';
 
@@ -234,6 +235,26 @@ function LoadingMessage() {
 }
 
 function EmptyState({ onPrompt }: { onPrompt: (prompt: string) => void }) {
+  const [showAllTopics, setShowAllTopics] = useState(false);
+
+  const totalTopicCount = useMemo(
+    () => topicCategories.reduce((sum, group) => sum + group.topics.length, 0),
+    [],
+  );
+
+  const displayedCategories = useMemo(
+    () =>
+      showAllTopics
+        ? topicCategories
+        : topicCategories
+            .map((group) => ({
+              ...group,
+              topics: group.topics.filter((topic) => topic.featured),
+            }))
+            .filter((group) => group.topics.length > 0),
+    [showAllTopics],
+  );
+
   return (
     <section className="animate-fade-up py-12 sm:py-20" data-testid="empty-state">
       <div className="mb-9 flex items-center gap-4">
@@ -268,6 +289,45 @@ function EmptyState({ onPrompt }: { onPrompt: (prompt: string) => void }) {
           ))}
         </div>
         <p className="mt-4 text-xs text-stone-400 dark:text-stone-500">Choose a question to review or edit it before sending.</p>
+      </div>
+      <div className="mt-8 border-t border-stone-200/80 pt-5 dark:border-[#304744] sm:mt-10" data-testid="section-supported-topics">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.15em] text-stone-500 dark:text-stone-400">
+            <BookOpen size={14} className="text-stone-500 dark:text-stone-400" />
+            Topics you can explore
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowAllTopics((current) => !current)}
+            aria-expanded={showAllTopics}
+            className="text-xs font-medium text-teal-800 underline decoration-stone-300 underline-offset-4 transition-colors hover:text-teal-950 hover:decoration-teal-700/60 dark:text-[#9bddd6] dark:decoration-[#48615c] dark:hover:text-[#c4eee9]"
+            data-testid="button-toggle-all-topics"
+          >
+            {showAllTopics ? 'Show fewer topics' : `View all topics (${totalTopicCount})`}
+          </button>
+        </div>
+        <div className="grid grid-cols-1 gap-x-8 gap-y-4 sm:grid-cols-2">
+          {displayedCategories.map((group) => (
+            <div key={group.id} data-testid={`topic-group-${group.id}`}>
+              <h2 className="mb-2 text-[11px] font-semibold uppercase tracking-[0.12em] text-stone-500 dark:text-stone-400">
+                {group.category}
+              </h2>
+              <div className="flex flex-wrap gap-1.5">
+                {group.topics.map((topic) => (
+                  <button
+                    key={topic.id}
+                    type="button"
+                    onClick={() => onPrompt(topic.prompt)}
+                    className="border border-stone-200 bg-[#fbfaf6] px-2.5 py-1.5 text-left text-xs leading-4 text-stone-700 transition-colors hover:border-teal-700/45 hover:bg-teal-50/55 dark:border-[#48615c] dark:bg-[#1d2e2d] dark:text-stone-200 dark:hover:border-[#73c8c0]/70 dark:hover:bg-[#243a38]"
+                    data-testid={`button-topic-${topic.id}`}
+                  >
+                    {topic.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
       </div>
     </section>
   );
