@@ -7,6 +7,7 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 import Home from '@/pages/home';
 import Landing from '@/pages/landing';
 import NotFound from '@/pages/not-found';
+import VisitPrep from '@/pages/visit-prep';
 
 const queryClient = new QueryClient();
 
@@ -16,6 +17,7 @@ function Router() {
       <Switch>
         <Route path="/" component={Landing} />
         <Route path="/assistant" component={Home} />
+        <Route path="/visit-prep" component={VisitPrep} />
         <Route component={NotFound} />
       </Switch>
     </ErrorBoundary>

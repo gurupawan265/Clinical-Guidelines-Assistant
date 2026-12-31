@@ -19,9 +19,10 @@ export function PageHeader({
 }: PageHeaderProps) {
   const [location] = useLocation();
   const isAssistantRoute = location === '/assistant';
+  const isVisitPrepRoute = location === '/visit-prep';
 
   return (
-    <header className="sticky top-0 z-30 border-b border-border/80 bg-surface/80 backdrop-blur-md">
+    <header className="no-print sticky top-0 z-30 border-b border-border/80 bg-surface/80 backdrop-blur-md">
       <div className="mx-auto flex w-full max-w-[1320px] items-center justify-between gap-2 px-3 py-3 sm:gap-4 sm:px-8 sm:py-3.5 lg:px-12">
         <Link
           href="/"
@@ -49,12 +50,23 @@ export function PageHeader({
               href="/"
               className={cn(
                 'rounded-[12px] px-2.5 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-bright focus-visible:ring-offset-2 sm:px-3 sm:text-sm',
-                !isAssistantRoute
+                !isAssistantRoute && !isVisitPrepRoute
                   ? 'hidden bg-muted text-navy sm:inline-flex'
-                  : 'text-muted-foreground hover:bg-muted hover:text-foreground',
+                  : 'hidden text-muted-foreground hover:bg-muted hover:text-foreground sm:inline-flex',
               )}
             >
               Overview
+            </Link>
+            <Link
+              href="/visit-prep"
+              className={cn(
+                'rounded-[12px] px-2.5 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-bright focus-visible:ring-offset-2 sm:px-3 sm:text-sm',
+                isVisitPrepRoute
+                  ? 'bg-primary/10 text-primary'
+                  : 'text-muted-foreground hover:bg-muted hover:text-foreground',
+              )}
+            >
+              Visit Prep
             </Link>
             <Link
               href="/assistant"

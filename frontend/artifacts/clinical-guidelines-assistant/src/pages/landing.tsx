@@ -440,6 +440,9 @@ export default function Landing() {
               <Link href="/assistant">Open assistant</Link>
             </Button>
             <Button asChild variant="outline" size="sm">
+              <Link href="/visit-prep">Prepare for a visit</Link>
+            </Button>
+            <Button asChild variant="outline" size="sm">
               <a href="#top">Back to top</a>
             </Button>
           </div>
