@@ -25,7 +25,9 @@ import {
   type VisitPrepSection,
 } from '@/lib/api';
 import { useTheme } from '@/lib/theme';
+import { SPECIALIST_BY_CATEGORY } from '@/lib/specialists';
 import { filterCategoriesBySupportedTopics } from '@/lib/topics';
+import { Link } from 'wouter';
 
 const STORAGE_PREFIX = 'clinical-guidelines-visit-prep:';
 const SECTION_ORDER = ['questions_to_ask', 'things_to_note', 'warning_signs'] as const;
@@ -220,6 +222,17 @@ export default function VisitPrep() {
     [supportedCategories],
   );
 
+  const selectedCategoryId = useMemo(() => {
+    const match = supportedCategories.find((group) =>
+      group.topics.some((t) => t.backendTopic === selectedTopic),
+    );
+    return match?.id || '';
+  }, [supportedCategories, selectedTopic]);
+
+  const recommendedSpecialist = selectedCategoryId
+    ? SPECIALIST_BY_CATEGORY[selectedCategoryId]
+    : undefined;
+
   useEffect(() => {
     if (!selectedTopic && flatTopics.length > 0) {
       setSelectedTopic(flatTopics[0].backendTopic);
@@ -368,6 +381,25 @@ export default function VisitPrep() {
               <Button type="button" variant="outline" size="sm" onClick={() => void handleGenerate()}>
                 <RotateCcw size={14} aria-hidden="true" />
                 Retry
+              </Button>
+            </div>
+          </Card>
+        )}
+
+        {recommendedSpecialist && (
+          <Card className="no-print border-teal/30 bg-accent/40 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="text-xs leading-5">
+                <p className="font-semibold text-navy">
+                  Typical specialist for {recommendedSpecialist.category}:{' '}
+                  <span className="text-primary">{recommendedSpecialist.specialist}</span>
+                </p>
+                <p className="text-muted-foreground">{recommendedSpecialist.description}</p>
+              </div>
+              <Button asChild variant="outline" size="sm">
+                <Link href={`/doctors?category=${recommendedSpecialist.category_id}`}>
+                  View demo directory
+                </Link>
               </Button>
             </div>
           </Card>

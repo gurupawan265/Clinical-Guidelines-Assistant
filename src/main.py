@@ -8,11 +8,11 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"
 # Ensure environment variables are loaded securely from the root .env before importing agent logic
 load_dotenv(find_dotenv())
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
-from typing import List, Dict
+from typing import Dict, List, Optional
 import uvicorn
 import traceback
 
@@ -23,6 +23,15 @@ from src.config import (
     BackendRetrievalError,
     ConfigurationError,
     get_rag_retrieval_mode,
+)
+from src.directory.service import (
+    AuthError,
+    AuthenticatedUser,
+    NotFoundError,
+    PermissionDeniedError,
+    authenticate_bearer_token,
+    get_specialist_categories,
+    store as directory_store,
 )
 
 app = FastAPI(title="Clinical Guidelines Assistant API")
@@ -83,6 +92,111 @@ class VisitPrepResponse(BaseModel):
     topic: str
     disclaimer: str
     sections: Dict[str, VisitPrepSection]
+
+
+class AppointmentCreateRequest(BaseModel):
+    doctor_id: str
+    topic_category: str
+    preferred_date: str
+    note: str = ""
+
+
+class AppointmentStatusRequest(BaseModel):
+    status: str
+
+
+class RoleUpdateRequest(BaseModel):
+    role: str
+
+
+def _require_auth_user(authorization: Optional[str] = Header(default=None)) -> AuthenticatedUser:
+    try:
+        return authenticate_bearer_token(authorization)
+    except AuthError as e:
+        raise HTTPException(status_code=401, detail=str(e))
+
+
+@app.get("/specialists")
+def list_specialists():
+    return {"categories": get_specialist_categories()}
+
+
+@app.get("/doctors")
+def list_doctors_endpoint(
+    specialty: Optional[str] = None,
+    category: Optional[str] = None,
+    query: Optional[str] = None,
+):
+    return {
+        "is_demo": True,
+        "doctors": directory_store.list_doctors(specialty=specialty, category=category, query=query),
+    }
+
+
+@app.get("/doctors/{doctor_id}")
+def get_doctor_endpoint(doctor_id: str):
+    try:
+        return directory_store.get_doctor(doctor_id)
+    except NotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@app.post("/appointments", status_code=201)
+def create_appointment_endpoint(
+    req: AppointmentCreateRequest,
+    user: AuthenticatedUser = Depends(_require_auth_user),
+):
+    try:
+        return directory_store.create_appointment(
+            user=user,
+            doctor_id=req.doctor_id,
+            topic_category=req.topic_category,
+            preferred_date=req.preferred_date,
+            note=req.note,
+        )
+    except PermissionDeniedError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except NotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@app.get("/appointments")
+def list_appointments_endpoint(
+    user: AuthenticatedUser = Depends(_require_auth_user),
+):
+    return {"role": user.role, "appointments": directory_store.list_appointments(user)}
+
+
+@app.patch("/appointments/{request_id}")
+def update_appointment_status_endpoint(
+    request_id: str,
+    req: AppointmentStatusRequest,
+    user: AuthenticatedUser = Depends(_require_auth_user),
+):
+    try:
+        return directory_store.update_appointment_status(user, request_id, req.status)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except PermissionDeniedError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except NotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@app.patch("/admin/users/{target_user_id}/role")
+def admin_update_role_endpoint(
+    target_user_id: str,
+    req: RoleUpdateRequest,
+    user: AuthenticatedUser = Depends(_require_auth_user),
+):
+    try:
+        return directory_store.admin_update_role(user, target_user_id, req.role)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except PermissionDeniedError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except NotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
 
 LEGACY_SUPPORTED_TOPICS = [
     "Asthma",

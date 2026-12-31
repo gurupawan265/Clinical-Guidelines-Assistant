@@ -4,6 +4,9 @@ import { Route, Switch, useLocation, Router as WouterRouter } from 'wouter';
 import { ErrorBoundary } from '@/components/error-boundary';
 import { Toaster } from '@/components/ui/toaster';
 import { TooltipProvider } from '@/components/ui/tooltip';
+import DashboardPage from '@/pages/dashboard';
+import DoctorProfilePage from '@/pages/doctor-profile';
+import Doctors from '@/pages/doctors';
 import Home from '@/pages/home';
 import Landing from '@/pages/landing';
 import NotFound from '@/pages/not-found';
@@ -18,6 +21,9 @@ function Router() {
         <Route path="/" component={Landing} />
         <Route path="/assistant" component={Home} />
         <Route path="/visit-prep" component={VisitPrep} />
+        <Route path="/doctors" component={Doctors} />
+        <Route path="/doctors/:id" component={DoctorProfilePage} />
+        <Route path="/dashboard" component={DashboardPage} />
         <Route component={NotFound} />
       </Switch>
     </ErrorBoundary>

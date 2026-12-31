@@ -45,6 +45,33 @@ export interface VisitPrepResponse {
   };
 }
 
+export interface DoctorProfile {
+  id: string;
+  user_id?: string | null;
+  display_name: string;
+  specialty: string;
+  categories: string[];
+  languages: string[];
+  availability: string;
+  bio: string;
+  is_demo: boolean;
+}
+
+export interface AppointmentRecord {
+  id: string;
+  patient_id: string;
+  patient_email?: string;
+  doctor_id: string;
+  doctor_name?: string;
+  specialty?: string;
+  topic_category: string;
+  preferred_date: string;
+  note: string;
+  status: 'pending' | 'accepted' | 'declined';
+  created_at: string;
+  updated_at: string;
+}
+
 const DEFAULT_PROD_API_URL = 'https://clinical-guidelines-assistant.onrender.com';
 
 function getApiBaseUrl(): string {
@@ -241,4 +268,81 @@ export async function generateVisitPrepSheet(topic: string): Promise<VisitPrepRe
     }
     throw error;
   }
+}
+
+export async function listDoctors(params?: {
+  specialty?: string;
+  category?: string;
+  query?: string;
+}): Promise<{ is_demo: boolean; doctors: DoctorProfile[] }> {
+  const qs = new URLSearchParams();
+  if (params?.specialty) qs.set('specialty', params.specialty);
+  if (params?.category) qs.set('category', params.category);
+  if (params?.query) qs.set('query', params.query);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const response = await fetch(`${getApiBaseUrl()}/doctors${suffix}`);
+  if (!response.ok) {
+    throw new Error(`Could not load specialist directory (HTTP ${response.status}).`);
+  }
+  return (await response.json()) as { is_demo: boolean; doctors: DoctorProfile[] };
+}
+
+export async function getDoctorProfile(doctorId: string): Promise<DoctorProfile> {
+  const response = await fetch(`${getApiBaseUrl()}/doctors/${encodeURIComponent(doctorId)}`);
+  if (!response.ok) {
+    throw new Error(`Doctor profile not found (HTTP ${response.status}).`);
+  }
+  return (await response.json()) as DoctorProfile;
+}
+
+export async function createAppointmentRequest(
+  payload: { doctor_id: string; topic_category: string; preferred_date: string; note: string },
+  accessToken: string,
+): Promise<AppointmentRecord> {
+  const response = await fetch(`${getApiBaseUrl()}/appointments`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    const body = (await response.json().catch(() => ({}))) as { detail?: string };
+    throw new Error(body.detail || `Could not submit request (HTTP ${response.status}).`);
+  }
+  return (await response.json()) as AppointmentRecord;
+}
+
+export async function listAppointments(
+  accessToken: string,
+): Promise<{ role: string; appointments: AppointmentRecord[] }> {
+  const response = await fetch(`${getApiBaseUrl()}/appointments`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (!response.ok) {
+    const body = (await response.json().catch(() => ({}))) as { detail?: string };
+    throw new Error(body.detail || `Could not load appointments (HTTP ${response.status}).`);
+  }
+  return (await response.json()) as { role: string; appointments: AppointmentRecord[] };
+}
+
+export async function updateAppointmentStatus(
+  requestId: string,
+  status: 'accepted' | 'declined',
+  accessToken: string,
+): Promise<AppointmentRecord> {
+  const response = await fetch(`${getApiBaseUrl()}/appointments/${encodeURIComponent(requestId)}`, {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify({ status }),
+  });
+  if (!response.ok) {
+    const body = (await response.json().catch(() => ({}))) as { detail?: string };
+    throw new Error(body.detail || `Could not update status (HTTP ${response.status}).`);
+  }
+  return (await response.json()) as AppointmentRecord;
 }

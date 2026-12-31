@@ -20,6 +20,7 @@ export function PageHeader({
   const [location] = useLocation();
   const isAssistantRoute = location === '/assistant';
   const isVisitPrepRoute = location === '/visit-prep';
+  const isDoctorsRoute = location.startsWith('/doctors') || location === '/dashboard';
 
   return (
     <header className="no-print sticky top-0 z-30 border-b border-border/80 bg-surface/80 backdrop-blur-md">
@@ -67,6 +68,17 @@ export function PageHeader({
               )}
             >
               Visit Prep
+            </Link>
+            <Link
+              href="/doctors"
+              className={cn(
+                'hidden rounded-[12px] px-2.5 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-bright focus-visible:ring-offset-2 sm:inline-flex sm:px-3 sm:text-sm',
+                isDoctorsRoute
+                  ? 'bg-primary/10 text-primary'
+                  : 'text-muted-foreground hover:bg-muted hover:text-foreground',
+              )}
+            >
+              Doctors
             </Link>
             <Link
               href="/assistant"
