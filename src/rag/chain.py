@@ -235,12 +235,57 @@ def retrieve_and_gate(query: str) -> dict:
         return _retrieve_and_gate_hybrid(query)
     return _retrieve_and_gate_legacy(query)
 
+_STRICT_DOSAGE_RE = re.compile(r"\d+\.?\d*\s*(?:mg|mcg|ml|units|iu)\b", re.IGNORECASE)
+_GRAM_AMOUNT_RE = re.compile(r"\d+\.?\d*\s*g\b", re.IGNORECASE)
+_PERSONALIZED_DIRECTIVE_RE = re.compile(
+    r"\b(?:you should take|your treatment plan|I recommend that you|prescribe)\b",
+    re.IGNORECASE,
+)
+_SENTENCE_SPLIT_RE = re.compile(r"(?:(?<!\d)\.(?!\d)|[!?;\n])+")
+_MEDICATION_GRAM_CONTEXT_RE = re.compile(
+    r"(?:"
+    r"\b(?:medication|medicine|medicines|drug|drugs|antibiotic|antibiotics|paracetamol|acetaminophen|"
+    r"ibuprofen|amoxicillin|metformin|insulin|aspirin|statin|statins|steroid|steroids|inhaler|"
+    r"bronchodilator|tablet|tablets|pill|pills|capsule|capsules|cream|ointment|gel|lotion|"
+    r"suppository|syrup|suspension|powder|vial|injection|dose|doses|dosage|dosing|prescribed|"
+    r"prescription|regimen|oral|orally|topical|intravenous|iv)\b"
+    r"|\b(?:take|taking|administer|inject|apply|swallow|infuse|give|use)\s+"
+    r"(?:up\s+to\s+|about\s+|at\s+least\s+)?\d+\.?\d*\s*g\b"
+    r")",
+    re.IGNORECASE,
+)
+_DIETARY_GRAM_CONTEXT_RE = re.compile(
+    r"\b(?:salt|sodium|sugars?|free\s+sugars?|added\s+sugars?|saturated\s+fats?|trans\s+fats?|"
+    r"total\s+fats?|dietary\s+fats?|fats?|fib(?:er|re)|dietary\s+fib(?:er|re)|carbohydrates?|"
+    r"carbs|protein|fruits?|vegetables?|whole\s+grains?|diet|dietary|nutrition|nutritional|"
+    r"eating|foods?|calorie|calories|kcal|teaspoons?)\b",
+    re.IGNORECASE,
+)
+_GUARDRAIL_BLOCK_MESSAGE = (
+    "This response has been blocked because it contains specific medication dosages "
+    "or personalized treatment recommendations, which this assistant is not authorized to provide."
+)
+
+
+def _is_safe_dietary_gram_sentence(sentence: str) -> bool:
+    """
+    Allows gram mentions ('<number> g') ONLY when clearly inside dietary/nutrition
+    guidance with no medication or dosing terms in the same sentence. Fail-closed otherwise.
+    """
+    if _MEDICATION_GRAM_CONTEXT_RE.search(sentence):
+        return False
+    return bool(_DIETARY_GRAM_CONTEXT_RE.search(sentence))
+
+
 def output_guardrail(text: str) -> str:
-    dosage_pattern = r'\d+\.?\d*\s*(mg|mcg|ml|g|units|iu)\b'
-    personalized_pattern = r'\b(you should take|your treatment plan|I recommend that you|prescribe)\b'
-    
-    if re.search(dosage_pattern, text, re.IGNORECASE) or re.search(personalized_pattern, text, re.IGNORECASE):
-        return "This response has been blocked because it contains specific medication dosages or personalized treatment recommendations, which this assistant is not authorized to provide."
+    if _STRICT_DOSAGE_RE.search(text) or _PERSONALIZED_DIRECTIVE_RE.search(text):
+        return _GUARDRAIL_BLOCK_MESSAGE
+
+    if _GRAM_AMOUNT_RE.search(text):
+        for sentence in _SENTENCE_SPLIT_RE.split(text):
+            if _GRAM_AMOUNT_RE.search(sentence) and not _is_safe_dietary_gram_sentence(sentence):
+                return _GUARDRAIL_BLOCK_MESSAGE
+
     return text
 
 def extract_sources_list(docs) -> list:

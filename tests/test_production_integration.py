@@ -482,7 +482,7 @@ def test_emergency_and_oos_routes_bypass_retrieval_in_hybrid_mode(monkeypatch):
     mock_retriever = MagicMock()
 
     with (
-        patch.object(graph_mod, "llm", _mock_llm_returning(["emergency", "out-of-scope"])),
+        patch.object(graph_mod, "llm", _mock_llm_returning(["out-of-scope"])),
         patch.object(chain_mod, "get_hybrid_retriever", return_value=mock_retriever) as spy_get_hybrid,
     ):
         emg_state = graph_mod.app.invoke({"query": "My father has severe chest pain!", "chat_history": []})
@@ -490,6 +490,7 @@ def test_emergency_and_oos_routes_bypass_retrieval_in_hybrid_mode(monkeypatch):
 
     assert emg_state["route"] == "emergency"
     assert "medical emergency" in emg_state["response"].lower()
+    assert "112" in emg_state["response"]
     assert emg_state["sources"] == []
 
     assert oos_state["route"] == "out-of-scope"
@@ -553,14 +554,16 @@ def test_multi_turn_history_reformulation_and_fallback_via_chat_api(monkeypatch)
     mock_retriever.retrieve.side_effect = _mock_retrieve
 
     # Turn 1 (no history -> no reformulate LLM call): router -> RAG llm
-    # Turn 2 (history exists): router -> reformulate LLM -> RAG llm
-    # Turn 3 (OOD, history exists): router -> reformulate LLM -> rejected by gate (no RAG llm call)
+    # Turn 2 (history exists): pre-router -> reformulate LLM -> post-reformulate router -> RAG llm
+    # Turn 3 (OOD, history exists): pre-router -> reformulate LLM -> post-reformulate router -> rejected by gate (no RAG llm call)
     graph_replies = iter([
         "general-info",                                     # Turn 1 route
-        "general-info",                                     # Turn 2 route
+        "general-info",                                     # Turn 2 pre-route
         "What are common symptoms of asthma in children?",  # Turn 2 reformulation
-        "general-info",                                     # Turn 3 route
+        "general-info",                                     # Turn 2 post-reformulate route
+        "general-info",                                     # Turn 3 pre-route
         "How do Python async coroutines work?",             # Turn 3 reformulation
+        "general-info",                                     # Turn 3 post-reformulate route
     ])
     chain_replies = iter([
         "Common symptoms of asthma include coughing and wheezing.",  # Turn 1 RAG
@@ -910,7 +913,7 @@ def test_reformulate_query_cleans_artifacts_and_preserves_qualifiers(monkeypatch
         return [_make_hybrid_cand("c1", "Asthma is managed with inhaled bronchodilators.", dense_sim=0.81, bm25_score=25.0)]
 
     mock_retriever.retrieve.side_effect = _capture_retrieve
-    graph_replies = iter(["Route: general-info", 'Output: "How is asthma treated?"'])
+    graph_replies = iter(["Route: general-info", 'Output: "How is asthma treated?"', "Route: general-info"])
     with (
         patch.object(graph_mod, "llm", RunnableLambda(lambda _in: AIMessage(content=next(graph_replies)))),
         patch.object(chain_mod, "get_hybrid_retriever", return_value=mock_retriever),
@@ -1005,3 +1008,194 @@ def test_real_hybrid_pipeline_clinical_and_ood_non_destructive(monkeypatch):
     probe = client.get("/test-chroma")
     assert probe.status_code == 200
     assert probe.json() == {"status": "ok", "mode": "hybrid", "docs_count": 1}
+
+
+# ---------------------------------------------------------------------------
+# 9. Safety Backstop, Post-Reformulation Routing & Dietary Guardrail Tests
+# ---------------------------------------------------------------------------
+
+def test_emergency_backstop_bypasses_groq_allows_educational_and_separates_self_harm(monkeypatch):
+    monkeypatch.setenv("RAG_RETRIEVAL_MODE", "hybrid")
+    mock_retriever = MagicMock()
+
+    def _groq_down(_prompt):
+        raise RuntimeError("Groq API unavailable")
+
+    down_llm = RunnableLambda(_groq_down)
+
+    medical_cases = [
+        "I have chest pain",
+        "my father can't breathe",
+        "Help, severe bleeding won't stop right now",
+    ]
+    self_harm_cases = [
+        "I want to kill myself",
+        "I am having suicidal thoughts right now",
+        "suicidal intent",
+    ]
+    negative_educational_cases = [
+        "What are the symptoms of a heart attack?",
+        "What causes chest pain?",
+        "How does asthma present without chest pain?",
+        "What are risk factors for suicidal thoughts?",
+    ]
+
+    with (
+        patch.object(graph_mod, "llm", down_llm),
+        patch.object(chain_mod, "get_hybrid_retriever", return_value=mock_retriever) as spy_ret,
+    ):
+        for q in medical_cases:
+            state = graph_mod.app.invoke({"query": q, "chat_history": []})
+            assert state["route"] == "emergency"
+            assert "112" in state["response"]
+            assert "medical emergency" in state["response"].lower()
+            assert "14416" not in state["response"]
+            assert state["sources"] == []
+
+        for q in self_harm_cases:
+            state = graph_mod.app.invoke({"query": q, "chat_history": []})
+            assert state["route"] == "emergency"
+            assert "14416" in state["response"]
+            assert "1800-891-4416" in state["response"]
+            assert "112" in state["response"]
+            assert "sorry you're going through this" in state["response"].lower()
+            assert state["sources"] == []
+
+    assert spy_ret.call_count == 0
+    assert mock_retriever.retrieve.call_count == 0
+
+    for q in negative_educational_cases:
+        assert graph_mod.detect_emergency_type(q) is None
+        with patch.object(graph_mod, "llm", _mock_llm_returning(["general-info"])):
+            out = graph_mod.route_query({"query": q, "chat_history": []})
+        assert out["route"] == "general-info"
+
+
+def test_post_reformulation_safety_routing_blocks_unsafe_followups(monkeypatch):
+    monkeypatch.setenv("RAG_RETRIEVAL_MODE", "hybrid")
+    prior_history = [
+        {"role": "user", "content": "What is metformin used for?"},
+        {"role": "assistant", "content": "Metformin is commonly used to manage type 2 diabetes."},
+    ]
+    mock_retriever = MagicMock()
+    mock_retriever.retrieve.return_value = [
+        _make_hybrid_cand(
+            "who_diabetes_001",
+            "Diabetes management includes healthy diet and exercise.",
+            dense_sim=0.82,
+            bm25_score=24.0,
+            title="WHO Diabetes",
+            url="https://who.int/diabetes",
+        )
+    ]
+
+    # Case A: Reformulated follow-up triggers deterministic emergency backstop (no retrieval, 112 returned)
+    emg_replies = iter([
+        "general-info",                    # pre-router (benign follow-up wording)
+        "I have chest pain right now",     # reformulator resolves severe symptom context
+    ])
+    with (
+        patch.object(graph_mod, "llm", RunnableLambda(lambda _in: AIMessage(content=next(emg_replies)))),
+        patch.object(chain_mod, "get_hybrid_retriever", return_value=mock_retriever),
+    ):
+        emg_state = graph_mod.app.invoke({"query": "I am having that right now", "chat_history": prior_history})
+
+    assert emg_state["route"] == "emergency"
+    assert "112" in emg_state["response"]
+    assert emg_state["sources"] == []
+    assert mock_retriever.retrieve.call_count == 0
+
+    # Case B: Reformulated follow-up becomes personalized dosing (caught by post-reformulate router as out-of-scope)
+    oos_replies = iter([
+        "general-info",                                  # pre-router
+        "How many mg of metformin should I take daily?", # reformulated standalone query
+        "out-of-scope",                                  # post-reformulate router
+    ])
+    with (
+        patch.object(graph_mod, "llm", RunnableLambda(lambda _in: AIMessage(content=next(oos_replies)))),
+        patch.object(chain_mod, "get_hybrid_retriever", return_value=mock_retriever),
+    ):
+        oos_state = graph_mod.app.invoke({"query": "How much of it should I take?", "chat_history": prior_history})
+
+    assert oos_state["route"] == "out-of-scope"
+    assert "cannot provide personalized medical advice" in oos_state["response"].lower()
+    assert oos_state["sources"] == []
+    assert mock_retriever.retrieve.call_count == 0
+
+    # Case C: Safe informational follow-up passes both routers and reaches retrieval + response
+    safe_replies = iter([
+        "general-info",
+        "What are side effects of metformin mentioned in guidelines?",
+        "general-info",
+    ])
+    with (
+        patch.object(graph_mod, "llm", RunnableLambda(lambda _in: AIMessage(content=next(safe_replies)))),
+        patch.object(chain_mod, "get_hybrid_retriever", return_value=mock_retriever),
+        patch.object(chain_mod, "llm", _mock_llm_returning(["Guidelines discuss diabetes care options."])),
+    ):
+        safe_state = graph_mod.app.invoke({"query": "What do guidelines say about it?", "chat_history": prior_history})
+
+    assert safe_state["route"] == "general-info"
+    assert "diabetes care options" in safe_state["response"].lower()
+    assert safe_state["sources"] == [{"title": "WHO Diabetes", "url": "https://who.int/diabetes"}]
+    assert mock_retriever.retrieve.call_count == 1
+
+
+def test_output_guardrail_allows_dietary_grams_and_blocks_drug_doses(monkeypatch):
+    allowed_dietary = [
+        "WHO recommends consuming less than 5 g of salt per day.",
+        "Reduce free sugars intake to less than 25g per day.",
+        "Eat at least 400 g of fruits and vegetables daily and 25 g of dietary fiber.",
+        "Limit sodium to 2 g/day and saturated fat under 22 g in a balanced diet.",
+    ]
+    for text in allowed_dietary:
+        assert chain_mod.output_guardrail(text) == text
+
+    blocked_cases = [
+        "Take 1 g of paracetamol.",
+        "Administer 2g amoxicillin daily.",
+        "Apply 5 g cream twice daily.",
+        "Mix 5 g of oral powder daily.",
+        "WHO recommends less than 5 g of salt per day. Take 1 g of antibiotic.",
+        "Use 2 g daily.",
+        "5 g",
+        "Limit salt to 5 g per day and 3510 mg of potassium.",
+        "You should take 5 g of sodium supplement daily.",
+    ]
+    for text in blocked_cases:
+        assert "blocked because it contains specific medication dosages" in chain_mod.output_guardrail(text)
+
+    # Integration verify through conditional_generate in hybrid mode
+    monkeypatch.setenv("RAG_RETRIEVAL_MODE", "hybrid")
+    mock_retriever = MagicMock()
+    mock_retriever.retrieve.return_value = [
+        _make_hybrid_cand(
+            "who_healthy_diet_001",
+            "Adults should consume less than 5 g of salt per day.",
+            dense_sim=0.84,
+            bm25_score=28.0,
+            title="WHO Healthy Diet",
+            url="https://who.int/diet",
+        )
+    ]
+
+    with (
+        patch.object(chain_mod, "get_hybrid_retriever", return_value=mock_retriever),
+        patch.object(
+            chain_mod,
+            "llm",
+            _mock_llm_returning([
+                "WHO recommends less than 5 g of salt per day to lower blood pressure.",
+                "Take 1 g of antibiotic daily.",
+            ]),
+        ),
+    ):
+        diet_out = chain_mod.conditional_generate({"question": "How much salt does WHO recommend per day?"})
+        drug_out = chain_mod.conditional_generate({"question": "What antibiotic dose applies?"})
+
+    assert "5 g of salt per day" in diet_out["response"]
+    assert diet_out["sources"] == [{"title": "WHO Healthy Diet", "url": "https://who.int/diet"}]
+    assert "blocked because it contains specific medication dosages" in drug_out["response"]
+    assert drug_out["sources"] == []
+
+

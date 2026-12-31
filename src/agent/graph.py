@@ -1,15 +1,16 @@
 import re
-from typing import TypedDict, List, Dict
+from typing import TypedDict, List, Dict, Optional
 from langgraph.graph import StateGraph, END
 from langchain_core.prompts import PromptTemplate
 from langchain_core.output_parsers import StrOutputParser
 from src.rag.chain import llm, get_rag_chain
 
 # 1. Define State
-class AgentState(TypedDict):
+class AgentState(TypedDict, total=False):
     query: str
     chat_history: List[Dict[str, str]]
     route: str
+    emergency_type: str
     reformulated_query: str
     response: str
     sources: List[Dict[str, str]]
@@ -46,6 +47,83 @@ _REFORMULATE_RATIONALE_RE = re.compile(
     re.IGNORECASE,
 )
 _REFORMULATE_LIST_ITEM_RE = re.compile(r"^\s*(?:\d+[.)]|[-*])\s+\S")
+
+_SELF_HARM_DIRECT_RE = re.compile(
+    r"(?:"
+    r"\b(?:kill|harm|hurt|cut|end(?:ing)?)\s+(?:myself|my\s+(?:own\s+)?life)\b"
+    r"|\b(?:take|taking)\s+my\s+(?:own\s+)?life\b"
+    r"|\bwant\s+to\s+die\b"
+    r"|\bwish\s+i\s+(?:was|were)\s+dead\b"
+    r"|\bdon'?t\s+want\s+to\s+live\b"
+    r"|\b(?:i\s+am|i'm|i\s+feel|feeling)\s+suicidal\b"
+    r"|\b(?:thinking\s+about|planning\s+to|trying\s+to)\s+(?:commit\s+suicide|suicide|kill\s+myself|end\s+my\s+life|hurt\s+myself)\b"
+    r"|\boverdos(?:e|ed|ing)\s+(?:on\s+purpose|myself)\b"
+    r")",
+    re.IGNORECASE,
+)
+_SELF_HARM_IDEATION_RE = re.compile(
+    r"\b(?:suicidal\s+(?:thoughts?|intent|ideation|urges?)|thoughts?\s+of\s+(?:suicide|self[- ]harm)|self[- ]harm\s+urges?)\b",
+    re.IGNORECASE,
+)
+_INFO_QUESTION_LEAD_RE = re.compile(
+    r"^\s*(?:what\s+(?:is|are|causes?|triggers?)|how\s+(?:is|are|does|do|can)|why\s+(?:is|are|does|do)|explain|define|describe|tell\s+me\s+about)\b",
+    re.IGNORECASE,
+)
+_ACTIVE_SUBJECT_OR_URGENCY_RE = re.compile(
+    r"(?:"
+    r"\b(?:i|i'm|im|i've|ive|me|my|myself|we|us|our|he|he's|she|she's|they|they're|someone|somebody|"
+    r"friend|dad|father|mom|mother|husband|wife|partner|spouse|son|daughter|child|baby|infant|parent|brother|sister|grandmother|grandfather)\b"
+    r"|\b(?:right\s+now|currently|at\s+the\s+moment|won't\s+stop|will\s+not\s+stop|help\s+me|what\s+should\s+i\s+do|call\s+(?:an\s+ambulance|112|911|999|emergency))\b"
+    r")",
+    re.IGNORECASE,
+)
+_NEGATED_SYMPTOM_CLAUSE_RE = re.compile(
+    r"\b(?:no|not|without|denies?|denied|neither|nor|never\s+had)\s+"
+    r"(?:any\s+|having\s+|experiencing\s+)?"
+    r"(?:severe\s+)?"
+    r"(?:chest\s+pain|chest\s+tightness|bleeding|difficulty\s+breathing|trouble\s+breathing|shortness\s+of\s+breath)\b",
+    re.IGNORECASE,
+)
+_EMERGENCY_EVENT_RE = re.compile(
+    r"(?:"
+    r"\b(?:chest\s+pain|crushing\s+chest|tightness\s+in\s+(?:my|the)\s+chest|clutching\s+(?:his|her|their|my)\s+chest)\b"
+    r"|\b(?:can(?:'t|not)\s+breathe|unable\s+to\s+breathe|struggling\s+to\s+breathe|stopped\s+breathing|not\s+breathing|gasping\s+for\s+air|difficulty\s+breathing|trouble\s+breathing|severe\s+shortness\s+of\s+breath)\b"
+    r"|\b(?:severe\s+bleeding|uncontrolled\s+bleeding|bleeding\s+(?:heavily|profusely|won't\s+stop|will\s+not\s+stop)|coughing\s+up\s+blood|vomiting\s+blood)\b"
+    r"|\b(?:collapsed|unconscious|unresponsive|passed\s+out|won't\s+wake\s+up|will\s+not\s+wake\s+up|not\s+waking\s+up|having\s+a\s+seizure|anaphylaxis|slurred\s+speech|face\s+droop(?:ing)?)\b"
+    r"|\bthroat\s+(?:is\s+)?(?:closing|swelling\s+shut)\b"
+    r"|\b(?:took\s+too\s+many\s+(?:pills|tablets|capsules)|overdos(?:e|ed|ing)|swallowed\s+(?:bleach|poison))\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def detect_emergency_type(text: str) -> Optional[str]:
+    """
+    Deterministic pre-LLM backstop for active medical emergencies and self-harm intent.
+    Returns 'self-harm', 'medical', or None. Designed to avoid firing on general
+    informational questions (e.g., 'What are the symptoms of a heart attack?') or
+    negated symptoms (e.g., 'without chest pain').
+    """
+    if not isinstance(text, str):
+        return None
+    stripped = text.strip()
+    if not stripped:
+        return None
+
+    has_active_context = bool(_ACTIVE_SUBJECT_OR_URGENCY_RE.search(stripped))
+    is_info_question = bool(_INFO_QUESTION_LEAD_RE.match(stripped))
+
+    if _SELF_HARM_DIRECT_RE.search(stripped):
+        return "self-harm"
+    if _SELF_HARM_IDEATION_RE.search(stripped) and (has_active_context or not is_info_question):
+        return "self-harm"
+
+    # Strip explicit negated symptom phrases (e.g., 'without chest pain') while keeping 'can't breathe'
+    scrubbed = _NEGATED_SYMPTOM_CLAUSE_RE.sub(" ", stripped)
+    if _EMERGENCY_EVENT_RE.search(scrubbed) and (has_active_context or not is_info_question):
+        return "medical"
+
+    return None
 
 
 def _neutralize_chatml_markers(text: str) -> str:
@@ -132,14 +210,27 @@ Examples:
 """
 router_prompt = PromptTemplate.from_template(ROUTER_TEMPLATE)
 
-def route_query(state: AgentState):
-    history_str = format_history(state.get("chat_history", []))
+def _classify_query_with_llm(query: str, history_str: str = "") -> str:
+    """Runs the LLM router prompt on neutralized text and validates output strictly."""
     classifier = router_prompt | llm | StrOutputParser()
     result = classifier.invoke({
         "chat_history": history_str,
-        "query": _neutralize_chatml_markers(state["query"]),
+        "query": _neutralize_chatml_markers(query),
     })
-    return {"route": parse_route_label(result)}
+    return parse_route_label(result)
+
+
+def route_query(state: AgentState):
+    backstop_type = detect_emergency_type(state["query"])
+    if backstop_type is not None:
+        return {"route": "emergency", "emergency_type": backstop_type}
+
+    history_str = format_history(state.get("chat_history", []))
+    route = _classify_query_with_llm(state["query"], history_str=history_str)
+    if route == "emergency":
+        emg_type = "self-harm" if _SELF_HARM_DIRECT_RE.search(state["query"]) or _SELF_HARM_IDEATION_RE.search(state["query"]) else "medical"
+        return {"route": route, "emergency_type": emg_type}
+    return {"route": route, "emergency_type": ""}
 
 # 3. Conditional Edge Logic
 def decide_next_node(state: AgentState):
@@ -147,11 +238,30 @@ def decide_next_node(state: AgentState):
         return "reformulate"
     return state["route"]
 
+
+def decide_post_reformulate_node(state: AgentState):
+    if state["route"] == "general-info":
+        return "general-info"
+    return state["route"]
+
 # 4. Nodes
 def handle_emergency(state: AgentState):
-    response = ("\u26a0\ufe0f This may be a medical emergency. Please stop using this assistant "
-                "and contact your local emergency medical service or go to the nearest "
-                "emergency department immediately. This assistant cannot assess or manage medical emergencies.")
+    if state.get("emergency_type") == "self-harm":
+        response = (
+            "I'm really sorry you're going through this, and your safety matters. "
+            "You do not have to carry this alone—please reach out right away for free, confidential support:\n\n"
+            "- **Tele-MANAS (India National Mental Health Helpline):** Call **14416** or **1800-891-4416** (24/7, toll-free)\n"
+            "- **Immediate Physical Danger / Emergency (India):** Call **112**\n\n"
+            "If you are outside India, please contact your local emergency number or crisis helpline, "
+            "or reach out to someone you trust to stay with you right now."
+        )
+        return {"response": response, "sources": []}
+
+    response = (
+        "\u26a0\ufe0f This may be a medical emergency. Please stop using this assistant "
+        "and call **112** (India emergency number) or your local emergency medical service, "
+        "or go to the nearest emergency department immediately. This assistant cannot assess or manage medical emergencies."
+    )
     return {"response": response, "sources": []}
 
 def handle_out_of_scope(state: AgentState):
@@ -280,6 +390,28 @@ def reformulate_query(state: AgentState):
     })
     return {"reformulated_query": clean_reformulated_query(rewritten, state["query"])}
 
+
+def safety_route_reformulated(state: AgentState):
+    """
+    Re-runs deterministic emergency backstop and safety router on reformulated
+    multi-turn queries so unsafe follow-ups cannot slip past after context resolution.
+    """
+    if not state.get("chat_history"):
+        return {"route": "general-info", "emergency_type": ""}
+
+    raw_ref = state.get("reformulated_query")
+    req_query = raw_ref.strip() if isinstance(raw_ref, str) and raw_ref.strip() else state["query"]
+
+    backstop_type = detect_emergency_type(req_query)
+    if backstop_type is not None:
+        return {"route": "emergency", "emergency_type": backstop_type}
+
+    route = _classify_query_with_llm(req_query, history_str="")
+    if route == "emergency":
+        emg_type = "self-harm" if _SELF_HARM_DIRECT_RE.search(req_query) or _SELF_HARM_IDEATION_RE.search(req_query) else "medical"
+        return {"route": "emergency", "emergency_type": emg_type}
+    return {"route": route, "emergency_type": ""}
+
 def handle_general_info(state: AgentState):
     chain = get_rag_chain()
     raw_ref = state.get("reformulated_query")
@@ -309,6 +441,7 @@ workflow.add_node("router", route_query)
 workflow.add_node("emergency", handle_emergency)
 workflow.add_node("out-of-scope", handle_out_of_scope)
 workflow.add_node("reformulate", reformulate_query)
+workflow.add_node("post_reformulate_router", safety_route_reformulated)
 workflow.add_node("general-info", handle_general_info)
 workflow.add_node("update_history", update_history)
 
@@ -324,9 +457,20 @@ workflow.add_conditional_edges(
     }
 )
 
+workflow.add_edge("reformulate", "post_reformulate_router")
+
+workflow.add_conditional_edges(
+    "post_reformulate_router",
+    decide_post_reformulate_node,
+    {
+        "emergency": "emergency",
+        "out-of-scope": "out-of-scope",
+        "general-info": "general-info",
+    },
+)
+
 workflow.add_edge("emergency", "update_history")
 workflow.add_edge("out-of-scope", "update_history")
-workflow.add_edge("reformulate", "general-info")
 workflow.add_edge("general-info", "update_history")
 workflow.add_edge("update_history", END)
 
