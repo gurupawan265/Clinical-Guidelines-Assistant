@@ -8,11 +8,11 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"
 # Ensure environment variables are loaded securely from the root .env before importing agent logic
 load_dotenv(find_dotenv())
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
-from typing import Dict, List, Optional
+from typing import List, Dict
 import uvicorn
 import traceback
 
@@ -23,15 +23,6 @@ from src.config import (
     BackendRetrievalError,
     ConfigurationError,
     get_rag_retrieval_mode,
-)
-from src.directory.service import (
-    AuthError,
-    AuthenticatedUser,
-    NotFoundError,
-    PermissionDeniedError,
-    authenticate_bearer_token,
-    get_specialist_categories,
-    store as directory_store,
 )
 
 app = FastAPI(title="Clinical Guidelines Assistant API")
@@ -73,130 +64,6 @@ class ChatResponse(BaseModel):
     answer: str
     route: str
     sources: List[Source]
-
-
-class VisitPrepRequest(BaseModel):
-    topic: str
-
-
-class VisitPrepSection(BaseModel):
-    key: str
-    title: str
-    has_evidence: bool
-    message: str = ""
-    items: List[str] = []
-    sources: List[Source] = []
-
-
-class VisitPrepResponse(BaseModel):
-    topic: str
-    disclaimer: str
-    sections: Dict[str, VisitPrepSection]
-
-
-class AppointmentCreateRequest(BaseModel):
-    doctor_id: str
-    topic_category: str
-    preferred_date: str
-    note: str = ""
-
-
-class AppointmentStatusRequest(BaseModel):
-    status: str
-
-
-class RoleUpdateRequest(BaseModel):
-    role: str
-
-
-def _require_auth_user(authorization: Optional[str] = Header(default=None)) -> AuthenticatedUser:
-    try:
-        return authenticate_bearer_token(authorization)
-    except AuthError as e:
-        raise HTTPException(status_code=401, detail=str(e))
-
-
-@app.get("/specialists")
-def list_specialists():
-    return {"categories": get_specialist_categories()}
-
-
-@app.get("/doctors")
-def list_doctors_endpoint(
-    specialty: Optional[str] = None,
-    category: Optional[str] = None,
-    query: Optional[str] = None,
-):
-    return {
-        "is_demo": True,
-        "doctors": directory_store.list_doctors(specialty=specialty, category=category, query=query),
-    }
-
-
-@app.get("/doctors/{doctor_id}")
-def get_doctor_endpoint(doctor_id: str):
-    try:
-        return directory_store.get_doctor(doctor_id)
-    except NotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-
-
-@app.post("/appointments", status_code=201)
-def create_appointment_endpoint(
-    req: AppointmentCreateRequest,
-    user: AuthenticatedUser = Depends(_require_auth_user),
-):
-    try:
-        return directory_store.create_appointment(
-            user=user,
-            doctor_id=req.doctor_id,
-            topic_category=req.topic_category,
-            preferred_date=req.preferred_date,
-            note=req.note,
-        )
-    except PermissionDeniedError as e:
-        raise HTTPException(status_code=403, detail=str(e))
-    except NotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-
-
-@app.get("/appointments")
-def list_appointments_endpoint(
-    user: AuthenticatedUser = Depends(_require_auth_user),
-):
-    return {"role": user.role, "appointments": directory_store.list_appointments(user)}
-
-
-@app.patch("/appointments/{request_id}")
-def update_appointment_status_endpoint(
-    request_id: str,
-    req: AppointmentStatusRequest,
-    user: AuthenticatedUser = Depends(_require_auth_user),
-):
-    try:
-        return directory_store.update_appointment_status(user, request_id, req.status)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except PermissionDeniedError as e:
-        raise HTTPException(status_code=403, detail=str(e))
-    except NotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-
-
-@app.patch("/admin/users/{target_user_id}/role")
-def admin_update_role_endpoint(
-    target_user_id: str,
-    req: RoleUpdateRequest,
-    user: AuthenticatedUser = Depends(_require_auth_user),
-):
-    try:
-        return directory_store.admin_update_role(user, target_user_id, req.role)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except PermissionDeniedError as e:
-        raise HTTPException(status_code=403, detail=str(e))
-    except NotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
 
 LEGACY_SUPPORTED_TOPICS = [
     "Asthma",
@@ -367,81 +234,6 @@ def chat_endpoint(req: ChatRequest):
             )
             for s in sources
         ],
-    )
-
-
-@app.post("/visit-prep", response_model=VisitPrepResponse)
-def visit_prep_endpoint(req: VisitPrepRequest):
-    topic = (req.topic or "").strip()
-    if not topic:
-        raise HTTPException(status_code=400, detail="topic is required")
-
-    try:
-        mode = get_rag_retrieval_mode()
-    except ConfigurationError as e:
-        return JSONResponse(
-            status_code=500,
-            content={"error_type": "configuration_error", "detail": str(e)},
-        )
-
-    allowed_topics = (
-        sorted(TOPIC_TO_DOMAIN_MAP.keys())
-        if mode == "hybrid"
-        else list(LEGACY_SUPPORTED_TOPICS)
-    )
-    allowed_lookup = {t.lower(): t for t in allowed_topics}
-    canonical_topic = allowed_lookup.get(topic.lower())
-    if not canonical_topic:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Topic '{topic}' is not supported in the active '{mode}' retrieval mode.",
-        )
-
-    from src.rag.visit_prep import generate_visit_prep_sheet
-
-    try:
-        sheet = generate_visit_prep_sheet(canonical_topic)
-    except (BackendInitializationError, FileNotFoundError) as e:
-        return JSONResponse(
-            status_code=503,
-            content={"error_type": "initialization_error", "detail": str(e)},
-        )
-    except BackendRetrievalError as e:
-        return JSONResponse(
-            status_code=503,
-            content={"error_type": "retrieval_error", "detail": str(e)},
-        )
-    except Exception as e:
-        print(f"[ERROR] VisitPrep Exception: {e}")
-        traceback.print_exc()
-        return JSONResponse(
-            status_code=500,
-            content={"error_type": "internal_error", "detail": f"Internal Server Error: {str(e)}"},
-        )
-
-    return VisitPrepResponse(
-        topic=sheet["topic"],
-        disclaimer=sheet["disclaimer"],
-        sections={
-            key: VisitPrepSection(
-                key=sec["key"],
-                title=sec["title"],
-                has_evidence=sec["has_evidence"],
-                message=sec["message"],
-                items=sec["items"],
-                sources=[
-                    Source(
-                        title=str(s.get("title", "")),
-                        url=str(s.get("url", "")),
-                        section_path=str(s.get("section_path", "")),
-                        publisher=str(s.get("publisher", "")),
-                        excerpt=str(s.get("excerpt", "")),
-                    )
-                    for s in sec["sources"]
-                ],
-            )
-            for key, sec in sheet["sections"].items()
-        },
     )
 
 if __name__ == "__main__":
