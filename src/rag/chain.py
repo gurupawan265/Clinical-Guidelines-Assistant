@@ -64,9 +64,14 @@ _torch_config_lock = threading.Lock()
 
 
 def _ensure_torch_runtime_bounds() -> None:
-    """Applies PyTorch single-thread CPU limits before loading any embedding model."""
+    """Applies PyTorch single-thread CPU limits before loading any PyTorch embedding model."""
     global _torch_configured
     if _torch_configured:
+        return
+    from src.config import get_bge_backend
+
+    if get_bge_backend() == "onnx":
+        _torch_configured = True
         return
     with _torch_config_lock:
         if _torch_configured:

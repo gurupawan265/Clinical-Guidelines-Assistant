@@ -1,5 +1,8 @@
 data/*
 !data/README.md
+!data/bm25/
+data/bm25/*
+!data/bm25/bm25_index.pkl
 
 .env
 .env.*

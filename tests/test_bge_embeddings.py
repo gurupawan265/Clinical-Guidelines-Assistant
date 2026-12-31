@@ -234,3 +234,53 @@ def test_chroma_embedding_path_and_vector_audit(bge_embedder):
     top_dist = search_res["distances"][0][0]
     assert top_id == "test_chunk_001", "Expected hypertension chunk as top match"
     assert top_dist < 0.4, f"Expected small cosine distance (< 0.4), got {top_dist}"
+
+
+# ---------------------------------------------------------------------------
+# Test 9: ONNX backend configuration, validation, and PyTorch parity
+# ---------------------------------------------------------------------------
+
+def test_bge_backend_env_validation(monkeypatch):
+    from src.config import ConfigurationError, get_bge_backend
+
+    monkeypatch.delenv("BGE_BACKEND", raising=False)
+    assert get_bge_backend() == "pytorch"
+
+    monkeypatch.setenv("BGE_BACKEND", "onnx")
+    assert get_bge_backend() == "onnx"
+
+    monkeypatch.setenv("BGE_BACKEND", "invalid_backend")
+    with pytest.raises(ConfigurationError):
+        get_bge_backend()
+
+
+def test_onnx_bge_embeddings_parity_and_validation(bge_embedder):
+    from src.rag.bge_embeddings import ONNXBGEEmbeddings
+
+    onnx_embedder = get_bge_embedding_function(backend="onnx")
+    assert isinstance(onnx_embedder, ONNXBGEEmbeddings)
+
+    query = "What are common symptoms of asthma?"
+    prepared = onnx_embedder.prepare_query_text(query)
+    assert prepared == f"{BGE_QUERY_INSTRUCTION}{query}"
+    assert onnx_embedder.prepare_query_text(prepared) == prepared
+
+    doc = "Asthma causes coughing, wheezing, and shortness of breath."
+    assert onnx_embedder.prepare_document_text(doc) == doc
+
+    q_onnx = np.array(onnx_embedder.embed_query(query), dtype=np.float32)
+    q_pt = np.array(bge_embedder.embed_query(query), dtype=np.float32)
+    assert q_onnx.shape == (BGE_EMBEDDING_DIM,)
+    assert np.all(np.isfinite(q_onnx))
+    assert math.isclose(float(np.linalg.norm(q_onnx)), 1.0, rel_tol=1e-4)
+    assert float(np.dot(q_onnx, q_pt)) >= 0.999
+
+    d_onnx = onnx_embedder.embed_documents([doc])
+    assert len(d_onnx) == 1
+    assert len(d_onnx[0]) == BGE_EMBEDDING_DIM
+    assert math.isclose(float(np.linalg.norm(d_onnx[0])), 1.0, rel_tol=1e-4)
+
+    with pytest.raises(ValueError):
+        onnx_embedder.embed_query("   ")
+    with pytest.raises(ValueError):
+        onnx_embedder.embed_documents(["  "])

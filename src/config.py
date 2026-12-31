@@ -57,6 +57,18 @@ BGE_CHUNK_OVERLAP_TOKENS = 45  # Overlap 40-50 BGE tokens
 BGE_MIN_CHUNK_TOKENS = 80      # Normal chunk threshold
 BGE_CHUNKING_VERSION = "2.1.2"
 
+# BGE Embedding Runtime Backend Settings
+BGE_BACKEND_ENV_VAR = "BGE_BACKEND"
+DEFAULT_BGE_BACKEND = "pytorch"
+VALID_BGE_BACKENDS = ("pytorch", "onnx")
+
+# Pinned ONNX BGE model (Qdrant optimized ONNX export; weight inspection showed
+# no QuantizeLinear/MatMulInteger/DynamicQuantizeLinear/DequantizeLinear ops)
+BGE_ONNX_REPO_ID = "qdrant/bge-small-en-v1.5-onnx-q"
+BGE_ONNX_REVISION = "aa8f8b060edb00e03bfdd08813a2949946c8ba55"
+BGE_ONNX_FILENAME = "model_optimized.onnx"
+BGE_ONNX_TOKENIZER_FILENAME = "tokenizer.json"
+
 # Hybrid RRF Retrieval Settings (Phase 2.4)
 RRF_K_CONSTANT = 60
 HYBRID_CANDIDATE_POOL_SIZE = 20
@@ -103,6 +115,23 @@ def get_rag_retrieval_mode() -> str:
         raise ConfigurationError(
             f"Invalid {RAG_RETRIEVAL_MODE_ENV_VAR}={raw_value!r}. "
             f"Must be one of {VALID_RAG_RETRIEVAL_MODES}."
+        )
+    return normalized
+
+
+def get_bge_backend() -> str:
+    """
+    Resolves and validates `BGE_BACKEND` (`pytorch` or `onnx`).
+    Defaults to `'pytorch'` when unset; raises `ConfigurationError` on invalid values.
+    """
+    raw_value = os.environ.get(BGE_BACKEND_ENV_VAR)
+    if raw_value is None:
+        return DEFAULT_BGE_BACKEND
+    normalized = raw_value.strip().lower()
+    if normalized not in VALID_BGE_BACKENDS:
+        raise ConfigurationError(
+            f"Invalid {BGE_BACKEND_ENV_VAR}={raw_value!r}. "
+            f"Must be one of {VALID_BGE_BACKENDS}."
         )
     return normalized
 

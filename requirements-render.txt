@@ -1,0 +1,17 @@
+# Lean runtime dependencies for Render deployment with BGE_BACKEND=onnx (no PyTorch).
+# Keep requirements.txt intact for local development and legacy-mode rollback.
+fastapi==0.142.2
+uvicorn==0.54.0
+python-dotenv==1.2.3
+httpx==0.28.1
+pydantic==2.13.5
+chromadb==1.5.9
+rank-bm25==0.2.2
+onnxruntime==1.23.2
+tokenizers==0.23.2
+huggingface-hub==1.33.0
+numpy==2.2.6
+langgraph==1.2.7
+langchain-core==1.6.6
+langchain-groq==1.1.3
+groq==0.37.1
