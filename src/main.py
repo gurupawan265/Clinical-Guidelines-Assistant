@@ -18,6 +18,7 @@ import traceback
 
 from src.agent.graph import app as workflow_app
 from src.config import (
+    TOPIC_TO_DOMAIN_MAP,
     BackendInitializationError,
     BackendRetrievalError,
     ConfigurationError,
@@ -55,15 +56,41 @@ class ChatRequest(BaseModel):
 class Source(BaseModel):
     title: str
     url: str
+    section_path: str = ""
+    publisher: str = ""
+    excerpt: str = ""
 
 class ChatResponse(BaseModel):
     answer: str
     route: str
     sources: List[Source]
 
+LEGACY_SUPPORTED_TOPICS = [
+    "Asthma",
+    "COPD",
+    "Dengue",
+    "Diabetes",
+    "Hypertension",
+    "Tuberculosis",
+]
+
+
 @app.get("/health")
 def health_check():
-    return {"status": "ok"}
+    try:
+        mode = get_rag_retrieval_mode()
+    except ConfigurationError:
+        mode = "legacy"
+    supported_topics = (
+        sorted(TOPIC_TO_DOMAIN_MAP.keys())
+        if mode == "hybrid"
+        else list(LEGACY_SUPPORTED_TOPICS)
+    )
+    return {
+        "status": "ok",
+        "retrieval_mode": mode,
+        "supported_topics": supported_topics,
+    }
 
 @app.get("/test-groq")
 def test_groq():
@@ -181,15 +208,32 @@ def chat_endpoint(req: ChatRequest):
     # Extract values from state
     answer = result.get("response", "No response generated.")
     route = result.get("route", "general-info")
-    sources = result.get("sources", [])
-    
+    raw_sources = result.get("sources", [])
+
+    lowered_answer = answer.lower()
+    is_refusal_or_blocked = (
+        route in ("emergency", "out-of-scope")
+        or "blocked because it contains specific medication dosages" in lowered_answer
+        or "don't have enough relevant information in my clinical guideline sources" in lowered_answer
+    )
+    sources = [] if is_refusal_or_blocked else raw_sources
+
     # Update our in-memory store using the updated history from graph
     conversations[req.conversation_id] = result.get("chat_history", chat_history)
-    
+
     return ChatResponse(
         answer=answer,
         route=route,
-        sources=[Source(title=s.get("title", ""), url=s.get("url", "")) for s in sources]
+        sources=[
+            Source(
+                title=str(s.get("title", "")),
+                url=str(s.get("url", "")),
+                section_path=str(s.get("section_path", "")),
+                publisher=str(s.get("publisher", "")),
+                excerpt=str(s.get("excerpt", "")),
+            )
+            for s in sources
+        ],
     )
 
 if __name__ == "__main__":

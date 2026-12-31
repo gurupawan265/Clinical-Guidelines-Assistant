@@ -288,18 +288,51 @@ def output_guardrail(text: str) -> str:
 
     return text
 
+def _infer_publisher_from_url(url: str) -> str:
+    lowered = (url or "").lower()
+    if "who.int" in lowered:
+        return "World Health Organization (WHO)"
+    if "medlineplus.gov" in lowered:
+        return "MedlinePlus (NIH)"
+    if "niddk.nih.gov" in lowered:
+        return "NIDDK (NIH)"
+    return ""
+
+
+def _build_chunk_excerpt(text: str, max_chars: int = 260) -> str:
+    cleaned = re.sub(r"\s+", " ", (text or "")).strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    truncated = cleaned[: max_chars - 3].rsplit(" ", 1)[0].strip()
+    return f"{truncated or cleaned[: max_chars - 3]}..."
+
+
 def extract_sources_list(docs) -> list:
-    if not docs: 
+    if not docs:
         return []
     sources_dict = {}
     for doc in docs:
-        title = doc.metadata.get("title", doc.metadata.get("topic", "Unknown Source"))
-        url = doc.metadata.get("url", "")
+        meta = getattr(doc, "metadata", None)
+        meta = meta if isinstance(meta, dict) else {}
+        title = meta.get("title", meta.get("topic", "Unknown Source"))
+        url = meta.get("url", "")
+        section_path = str(meta.get("section_path") or meta.get("section_title") or "").strip()
+        publisher = str(meta.get("publisher") or meta.get("source_name") or "").strip()
+        if not publisher and url:
+            publisher = _infer_publisher_from_url(url)
+        excerpt = _build_chunk_excerpt(getattr(doc, "page_content", "") or "")
+
         # Use URL as key to deduplicate
         key = url if url else title
         if key not in sources_dict:
-            sources_dict[key] = {"title": title, "url": url}
-    
+            sources_dict[key] = {
+                "title": title,
+                "url": url,
+                "section_path": section_path,
+                "publisher": publisher,
+                "excerpt": excerpt,
+            }
+
     return list(sources_dict.values())
 
 def conditional_generate(inputs: dict) -> dict:

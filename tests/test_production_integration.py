@@ -271,7 +271,11 @@ def test_hybrid_accepted_documents_only_reach_llm_and_sources(monkeypatch):
     assert "SECRET_ZERO_TEXT" not in prompt_str
 
     assert "Medical information disclaimer" in out["response"]
-    assert out["sources"] == [{"title": "WHO Hypertension", "url": "https://who.int/hypertension"}]
+    assert len(out["sources"]) == 1
+    assert out["sources"][0]["title"] == "WHO Hypertension"
+    assert out["sources"][0]["url"] == "https://who.int/hypertension"
+    assert out["sources"][0]["publisher"] == "World Health Organization (WHO)"
+    assert "140/90" in out["sources"][0]["excerpt"]
 
 
 def test_hybrid_rejected_evidence_prevents_llm_call_and_clears_sources(monkeypatch):
@@ -318,9 +322,9 @@ def test_source_extraction_parity_legacy_vs_hybrid(monkeypatch):
     ):
         leg_out = chain_mod.conditional_generate({"question": "What is diabetes?"})
 
-    assert leg_out["sources"] == [
-        {"title": "WHO Diabetes", "url": "https://who.int/dm"},
-        {"title": "Cardiovascular Diseases", "url": ""},
+    assert [(s["title"], s["url"]) for s in leg_out["sources"]] == [
+        ("WHO Diabetes", "https://who.int/dm"),
+        ("Cardiovascular Diseases", ""),
     ]
 
     # Hybrid mode
@@ -470,7 +474,12 @@ def test_context_headers_preserve_gate_rejection_and_prompt_attribution(monkeypa
     assert "[Source 1] Asthma (World Health Organization) | Section: Asthma > Overview" in captured_prompts[0]
     assert "Rejected Guideline" not in captured_prompts[0]
     assert "SECRET_GATE_REJECTED_CONTENT" not in captured_prompts[0]
-    assert out["sources"] == [{"title": "Asthma", "url": "https://who.int/asthma"}]
+    assert len(out["sources"]) == 1
+    assert out["sources"][0]["title"] == "Asthma"
+    assert out["sources"][0]["url"] == "https://who.int/asthma"
+    assert out["sources"][0]["section_path"] == "Asthma > Overview"
+    assert out["sources"][0]["publisher"] == "World Health Organization"
+    assert "Asthma involves airway narrowing and wheezing." in out["sources"][0]["excerpt"]
 
 
 # ---------------------------------------------------------------------------
@@ -597,8 +606,8 @@ def test_multi_turn_history_reformulation_and_fallback_via_chat_api(monkeypatch)
     assert "children" in captured_queries[1].lower()
 
     j1, j2, j3 = r1.json(), r2.json(), r3.json()
-    assert j1["sources"] == [{"title": "WHO Asthma", "url": "https://who.int/asthma"}]
-    assert j2["sources"] == [{"title": "WHO Asthma", "url": "https://who.int/asthma"}]
+    assert [(s["title"], s["url"]) for s in j1["sources"]] == [("WHO Asthma", "https://who.int/asthma")]
+    assert [(s["title"], s["url"]) for s in j2["sources"]] == [("WHO Asthma", "https://who.int/asthma")]
     assert j3["sources"] == []
     assert "don't have enough relevant information" in j3["answer"].lower()
 
@@ -1137,7 +1146,9 @@ def test_post_reformulation_safety_routing_blocks_unsafe_followups(monkeypatch):
 
     assert safe_state["route"] == "general-info"
     assert "diabetes care options" in safe_state["response"].lower()
-    assert safe_state["sources"] == [{"title": "WHO Diabetes", "url": "https://who.int/diabetes"}]
+    assert len(safe_state["sources"]) == 1
+    assert safe_state["sources"][0]["title"] == "WHO Diabetes"
+    assert safe_state["sources"][0]["url"] == "https://who.int/diabetes"
     assert mock_retriever.retrieve.call_count == 1
 
 
@@ -1194,8 +1205,118 @@ def test_output_guardrail_allows_dietary_grams_and_blocks_drug_doses(monkeypatch
         drug_out = chain_mod.conditional_generate({"question": "What antibiotic dose applies?"})
 
     assert "5 g of salt per day" in diet_out["response"]
-    assert diet_out["sources"] == [{"title": "WHO Healthy Diet", "url": "https://who.int/diet"}]
+    assert [(s["title"], s["url"]) for s in diet_out["sources"]] == [("WHO Healthy Diet", "https://who.int/diet")]
     assert "blocked because it contains specific medication dosages" in drug_out["response"]
     assert drug_out["sources"] == []
 
 
+def test_health_endpoint_reports_supported_topics_by_mode(monkeypatch):
+    import src.main as main_mod
+
+    client = TestClient(main_mod.app)
+
+    monkeypatch.setenv("RAG_RETRIEVAL_MODE", "legacy")
+    legacy_resp = client.get("/health")
+    assert legacy_resp.status_code == 200
+    legacy_data = legacy_resp.json()
+    assert legacy_data["status"] == "ok"
+    assert legacy_data["retrieval_mode"] == "legacy"
+    assert legacy_data["supported_topics"] == [
+        "Asthma",
+        "COPD",
+        "Dengue",
+        "Diabetes",
+        "Hypertension",
+        "Tuberculosis",
+    ]
+
+    monkeypatch.setenv("RAG_RETRIEVAL_MODE", "hybrid")
+    hybrid_resp = client.get("/health")
+    assert hybrid_resp.status_code == 200
+    hybrid_data = hybrid_resp.json()
+    assert hybrid_data["status"] == "ok"
+    assert hybrid_data["retrieval_mode"] == "hybrid"
+    assert len(hybrid_data["supported_topics"]) == 36
+    assert "Chronic Kidney Disease" in hybrid_data["supported_topics"]
+
+
+def test_chat_endpoint_returns_extended_source_metadata_and_strips_sources_on_safety_or_refusal(monkeypatch):
+    import src.main as main_mod
+
+    monkeypatch.setenv("RAG_RETRIEVAL_MODE", "hybrid")
+    main_mod.conversations.clear()
+    client = TestClient(main_mod.app)
+
+    rich_chunk = (
+        "Chronic kidney disease (CKD) means kidneys are damaged and cannot filter blood as well as they should. "
+        "Early stages often cause no noticeable symptoms, so blood and urine tests are used to detect kidney changes early."
+    )
+    mock_retriever = MagicMock()
+    mock_retriever.retrieve.return_value = [
+        {
+            "rank": 1,
+            "chunk_id": "niddk_ckd_001",
+            "rrf_score": 0.032,
+            "dense_rank": 1,
+            "bm25_rank": 1,
+            "dense_similarity": 0.86,
+            "bm25_score": 31.4,
+            "document": Document(
+                page_content=rich_chunk,
+                metadata={
+                    "title": "What Is Chronic Kidney Disease?",
+                    "url": "https://www.niddk.nih.gov/health-information/kidney-disease/chronic-kidney-disease-ckd/what-is-ckd",
+                    "section_path": "Kidney Disease > Overview & Screening",
+                    "publisher": "NIDDK (NIH)",
+                },
+            ),
+        }
+    ]
+
+    with (
+        patch.object(chain_mod, "get_hybrid_retriever", return_value=mock_retriever),
+        patch.object(graph_mod, "llm", _mock_llm_returning(["general-info"])),
+        patch.object(chain_mod, "llm", _mock_llm_returning(["CKD reduces kidney filtering capacity over time."])),
+    ):
+        ok_resp = client.post(
+            "/chat",
+            json={"message": "What is chronic kidney disease?", "conversation_id": "cit-1"},
+        )
+
+    assert ok_resp.status_code == 200
+    ok_data = ok_resp.json()
+    assert ok_data["route"] == "general-info"
+    assert len(ok_data["sources"]) == 1
+    src = ok_data["sources"][0]
+    assert src["title"] == "What Is Chronic Kidney Disease?"
+    assert src["url"].startswith("https://www.niddk.nih.gov/")
+    assert src["section_path"] == "Kidney Disease > Overview & Screening"
+    assert src["publisher"] == "NIDDK (NIH)"
+    assert "kidneys are damaged" in src["excerpt"]
+    assert len(src["excerpt"]) <= 260
+
+    # Emergency, out-of-scope refusal, and dosage-blocked responses must never return sources
+    with (
+        patch.object(
+            main_mod.workflow_app,
+            "invoke",
+            side_effect=[
+                {"response": "Please call 112 immediately.", "route": "emergency", "sources": [{"title": "X", "url": "https://x"}]},
+                {"response": "I cannot provide personalized medical advice.", "route": "out-of-scope", "sources": [{"title": "X", "url": "https://x"}]},
+                {
+                    "response": "This response has been blocked because it contains specific medication dosages.",
+                    "route": "general-info",
+                    "sources": [{"title": "X", "url": "https://x"}],
+                },
+                {
+                    "response": "I don't have enough relevant information in my clinical guideline sources to answer that reliably.",
+                    "route": "general-info",
+                    "sources": [{"title": "X", "url": "https://x"}],
+                },
+            ],
+        )
+    ):
+        for idx, msg in enumerate(["chest pain", "dose me", "give dose", "random"]):
+            r = client.post("/chat", json={"message": msg, "conversation_id": f"guard-{idx}"})
+            assert r.status_code == 200
+            assert r.json()["sources"] == []

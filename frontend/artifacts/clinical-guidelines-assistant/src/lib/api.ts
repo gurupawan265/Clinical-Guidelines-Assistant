@@ -3,6 +3,9 @@ export type ChatRoute = 'general-info' | 'emergency' | 'out-of-scope';
 export interface ChatSource {
   title: string;
   url: string;
+  section_path?: string;
+  publisher?: string;
+  excerpt?: string;
 }
 
 export interface SendChatRequest {
@@ -14,6 +17,12 @@ export interface SendChatResponse {
   answer: string;
   route: ChatRoute;
   sources: ChatSource[];
+}
+
+export interface BackendHealth {
+  status: string;
+  retrieval_mode?: 'legacy' | 'hybrid';
+  supported_topics?: string[];
 }
 
 const DEFAULT_PROD_API_URL = 'https://clinical-guidelines-assistant.onrender.com';
@@ -53,13 +62,21 @@ function parseChatResponse(value: unknown): SendChatResponse {
     throw new Error('The chat service returned an incomplete response.');
   }
 
-  const sources = candidate.sources.filter(
-    (source): source is ChatSource =>
-      !!source &&
-      typeof source === 'object' &&
-      typeof (source as Record<string, unknown>).title === 'string' &&
-      typeof (source as Record<string, unknown>).url === 'string',
-  );
+  const sources = candidate.sources
+    .filter(
+      (source): source is Record<string, unknown> =>
+        !!source &&
+        typeof source === 'object' &&
+        typeof (source as Record<string, unknown>).title === 'string' &&
+        typeof (source as Record<string, unknown>).url === 'string',
+    )
+    .map((source): ChatSource => ({
+      title: source.title as string,
+      url: source.url as string,
+      section_path: typeof source.section_path === 'string' ? source.section_path : '',
+      publisher: typeof source.publisher === 'string' ? source.publisher : '',
+      excerpt: typeof source.excerpt === 'string' ? source.excerpt : '',
+    }));
 
   return { answer: candidate.answer, route: candidate.route, sources };
 }
@@ -119,5 +136,45 @@ export async function sendChatMessage(payload: SendChatRequest): Promise<SendCha
       );
     }
     throw error;
+  }
+}
+
+/**
+ * Queries `/health` with a short timeout to discover which retrieval mode and
+ * topic list the active backend currently serves.
+ */
+export async function getHealthStatus(): Promise<BackendHealth | null> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 5000);
+
+  try {
+    const response = await fetch(`${getApiBaseUrl()}/health`, {
+      method: 'GET',
+      signal: controller.signal,
+    });
+    clearTimeout(timeoutId);
+    if (!response.ok) return null;
+
+    const body = (await response.json()) as Record<string, unknown>;
+    if (!body || typeof body !== 'object' || typeof body.status !== 'string') {
+      return null;
+    }
+
+    const retrievalMode =
+      body.retrieval_mode === 'legacy' || body.retrieval_mode === 'hybrid'
+        ? body.retrieval_mode
+        : undefined;
+    const supportedTopics = Array.isArray(body.supported_topics)
+      ? body.supported_topics.filter((topic): topic is string => typeof topic === 'string')
+      : undefined;
+
+    return {
+      status: body.status,
+      retrieval_mode: retrievalMode,
+      supported_topics: supportedTopics,
+    };
+  } catch {
+    clearTimeout(timeoutId);
+    return null;
   }
 }
