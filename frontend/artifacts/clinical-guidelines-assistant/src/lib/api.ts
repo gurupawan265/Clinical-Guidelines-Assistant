@@ -25,6 +25,26 @@ export interface BackendHealth {
   supported_topics?: string[];
 }
 
+export interface VisitPrepSection {
+  key: string;
+  title: string;
+  has_evidence: boolean;
+  message: string;
+  items: string[];
+  sources: ChatSource[];
+}
+
+export interface VisitPrepResponse {
+  topic: string;
+  disclaimer: string;
+  sections: {
+    questions_to_ask?: VisitPrepSection;
+    things_to_note?: VisitPrepSection;
+    warning_signs?: VisitPrepSection;
+    [key: string]: VisitPrepSection | undefined;
+  };
+}
+
 const DEFAULT_PROD_API_URL = 'https://clinical-guidelines-assistant.onrender.com';
 
 function getApiBaseUrl(): string {
@@ -176,5 +196,49 @@ export async function getHealthStatus(): Promise<BackendHealth | null> {
   } catch {
     clearTimeout(timeoutId);
     return null;
+  }
+}
+
+/**
+ * Generates a grounded doctor-visit preparation sheet for a supported topic
+ * via `POST /visit-prep`. Private notes and checkboxes never leave the browser.
+ */
+export async function generateVisitPrepSheet(topic: string): Promise<VisitPrepResponse> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 75000);
+
+  try {
+    const response = await fetch(`${getApiBaseUrl()}/visit-prep`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ topic }),
+      signal: controller.signal,
+    });
+    clearTimeout(timeoutId);
+
+    if (!response.ok) {
+      let errDetail = '';
+      try {
+        const errorJson = (await response.json()) as Record<string, unknown>;
+        if (errorJson && typeof errorJson.detail === 'string') {
+          errDetail = `: ${errorJson.detail}`;
+        }
+      } catch {
+        // ignore JSON parse failure
+      }
+      throw new Error(`Could not generate visit prep sheet (HTTP ${response.status})${errDetail}`);
+    }
+
+    const body = (await response.json()) as VisitPrepResponse;
+    if (!body || typeof body.topic !== 'string' || !body.sections || typeof body.sections !== 'object') {
+      throw new Error('The visit prep service returned an invalid response.');
+    }
+    return body;
+  } catch (error: unknown) {
+    clearTimeout(timeoutId);
+    if (error instanceof Error && error.name === 'AbortError') {
+      throw new Error('Request timed out while generating your visit prep sheet. Please try again.');
+    }
+    throw error;
   }
 }

@@ -65,6 +65,25 @@ class ChatResponse(BaseModel):
     route: str
     sources: List[Source]
 
+
+class VisitPrepRequest(BaseModel):
+    topic: str
+
+
+class VisitPrepSection(BaseModel):
+    key: str
+    title: str
+    has_evidence: bool
+    message: str = ""
+    items: List[str] = []
+    sources: List[Source] = []
+
+
+class VisitPrepResponse(BaseModel):
+    topic: str
+    disclaimer: str
+    sections: Dict[str, VisitPrepSection]
+
 LEGACY_SUPPORTED_TOPICS = [
     "Asthma",
     "COPD",
@@ -234,6 +253,81 @@ def chat_endpoint(req: ChatRequest):
             )
             for s in sources
         ],
+    )
+
+
+@app.post("/visit-prep", response_model=VisitPrepResponse)
+def visit_prep_endpoint(req: VisitPrepRequest):
+    topic = (req.topic or "").strip()
+    if not topic:
+        raise HTTPException(status_code=400, detail="topic is required")
+
+    try:
+        mode = get_rag_retrieval_mode()
+    except ConfigurationError as e:
+        return JSONResponse(
+            status_code=500,
+            content={"error_type": "configuration_error", "detail": str(e)},
+        )
+
+    allowed_topics = (
+        sorted(TOPIC_TO_DOMAIN_MAP.keys())
+        if mode == "hybrid"
+        else list(LEGACY_SUPPORTED_TOPICS)
+    )
+    allowed_lookup = {t.lower(): t for t in allowed_topics}
+    canonical_topic = allowed_lookup.get(topic.lower())
+    if not canonical_topic:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Topic '{topic}' is not supported in the active '{mode}' retrieval mode.",
+        )
+
+    from src.rag.visit_prep import generate_visit_prep_sheet
+
+    try:
+        sheet = generate_visit_prep_sheet(canonical_topic)
+    except (BackendInitializationError, FileNotFoundError) as e:
+        return JSONResponse(
+            status_code=503,
+            content={"error_type": "initialization_error", "detail": str(e)},
+        )
+    except BackendRetrievalError as e:
+        return JSONResponse(
+            status_code=503,
+            content={"error_type": "retrieval_error", "detail": str(e)},
+        )
+    except Exception as e:
+        print(f"[ERROR] VisitPrep Exception: {e}")
+        traceback.print_exc()
+        return JSONResponse(
+            status_code=500,
+            content={"error_type": "internal_error", "detail": f"Internal Server Error: {str(e)}"},
+        )
+
+    return VisitPrepResponse(
+        topic=sheet["topic"],
+        disclaimer=sheet["disclaimer"],
+        sections={
+            key: VisitPrepSection(
+                key=sec["key"],
+                title=sec["title"],
+                has_evidence=sec["has_evidence"],
+                message=sec["message"],
+                items=sec["items"],
+                sources=[
+                    Source(
+                        title=str(s.get("title", "")),
+                        url=str(s.get("url", "")),
+                        section_path=str(s.get("section_path", "")),
+                        publisher=str(s.get("publisher", "")),
+                        excerpt=str(s.get("excerpt", "")),
+                    )
+                    for s in sec["sources"]
+                ],
+            )
+            for key, sec in sheet["sections"].items()
+        },
     )
 
 if __name__ == "__main__":

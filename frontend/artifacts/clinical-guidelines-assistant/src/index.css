@@ -172,3 +172,27 @@
   color: var(--bright);
   text-decoration-color: var(--bright);
 }
+
+@media print {
+  .no-print,
+  header,
+  .clinical-shell::before {
+    display: none !important;
+  }
+
+  html,
+  body {
+    background: #ffffff !important;
+    color: #0f172a !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+
+  .print-section {
+    break-inside: avoid;
+    page-break-inside: avoid;
+    box-shadow: none !important;
+    border-color: #cbd5e1 !important;
+    background: #ffffff !important;
+  }
+}
