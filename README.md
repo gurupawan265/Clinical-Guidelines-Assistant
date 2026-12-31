@@ -19,12 +19,14 @@ The **Clinical Guidelines Assistant** addresses these issues through a constrain
 ## 2. Features
 
 - **Medical Question Answering:** Grounds informational answers strictly in retrieved guideline passages from WHO, MedlinePlus (NIH), and NIDDK (NIH).
-- **Source-Backed Answers & Attribution:** Passes numbered source headers (`[Source N] Title (Publisher) | Section: Section Path`) into the prompt context and returns deduplicated reference titles and URLs (`sources`) from the exact accepted document list.
-- **Multi-Turn Conversations:** Retains a sliding 4-turn (8-message) window on the backend and reformulates follow-up queries (e.g., *"What about children?"*) into standalone retrieval queries while preserving clinical qualifiers. Frontend session management isolates fresh IDs on **New conversation**.
-- **Emergency & Out-of-Scope Routing:** Uses a LangGraph router whose prompt (`ROUTER_TEMPLATE`) instructs the LLM classifier to prioritize active emergency symptoms; `parse_route_label()` validates the classifier's output, defaults any ambiguous or malformed output safely to `out-of-scope`, and bypasses retrieval/LLM generation for non-informational turns.
-- **Retrieval Relevance Gate (`EvidenceGate`):** Filters out OOD queries and low-evidence sibling chunks using configured dense cosine similarity and lexically grounded BM25 thresholds rather than raw RRF ranks.
-- **Homepage Supported Topics Explorer:** Displays a compact **"Topics you can explore"** directory (12 featured homepage topic entries initially across 4 categories, expandable to all 36 homepage topic entries across 8 categories). These 36 entries correspond to the locally built hybrid corpus (`RAG_RETRIEVAL_MODE=hybrid`); the default legacy backend covers 6 WHO topics. Clicking any topic pre-fills the composer without auto-submitting.
-- **Safe Markdown Rendering:** Renders assistant answers via `react-markdown` + `remark-gfm` with raw HTML disabled, `dangerouslySetInnerHTML` avoided, strict URL scheme allowlisting (`http:`, `https:`, `mailto:`, `/`, `#`), and overflow-safe code/table blocks.
+- **Source-Backed Citations & Excerpt Panel:** Returns deduplicated citations with `title`, `url`, `section_path`, `publisher`, and a short chunk `excerpt`. Grounded answers show numbered citation cards that open a detail panel with the retrieved excerpt and original link; emergency, out-of-scope, refusal, and dosage-blocked answers return zero sources.
+- **Multi-Turn Conversations:** Retains a sliding 4-turn (8-message) window on the backend and reformulates follow-up queries while preserving clinical qualifiers. **New conversation** resets to a fresh session ID.
+- **Deterministic Emergency Backstop & Safety Routing:** Pre-LLM checks detect active emergencies (`112` India emergency alert) and self-harm intent (Tele-MANAS `14416` / `1800-891-4416`) even when Groq is unavailable, without firing on general educational questions. Safety routing re-runs after query reformulation, and ambiguous classifier output defaults to `out-of-scope`.
+- **Retrieval Relevance Gate (`EvidenceGate`):** Filters out OOD queries and weak sibling chunks using dense cosine similarity (`>= 0.60`) and lexically grounded BM25 (`>= 20.0`) rather than raw RRF rank.
+- **Landing Page & Redesigned Workspace:** Editorial landing page at `/`, redesigned chat workspace at `/assistant` (left sidebar / mobile drawer, scrollable messages, fixed composer, copy button, loading skeleton, error retry, distinct normal/refusal/emergency styling).
+- **Prepare for Your Doctor Visit (`/visit-prep`):** Generates grounded checklists (questions to ask, things to note beforehand, urgent warning signs) reusing the existing retriever, `EvidenceGate`, and `output_guardrail`, with explicit insufficient-evidence notices when a section lacks evidence, browser-only `localStorage` ticks & private notes, and a print/PDF stylesheet.
+- **Specialist Mapping & Demo Directory (`/doctors`, `/doctors/:id`, `/dashboard`):** Maps all 8 topic categories to specialist types (e.g., Kidney Health → Nephrologist) with clearly labelled **`Demo data`** placeholder profiles, server-enforced `patient` / `doctor` / `admin` role checks, appointment request status workflow, and Postgres RLS SQL schema (`sql/directory_rls_schema.sql`).
+- **Safe Markdown Rendering:** Renders assistant answers via `react-markdown` + `remark-gfm` with raw HTML disabled and strict URL scheme allowlisting.
 
 ---
 
@@ -100,8 +102,8 @@ flowchart TD
 | **BM25 Sparse** | `data/bm25/bm25_index.pkl` | `BM25Okapi` + `tokenize_medical_text` | Exact same 257 section-aware chunks | Used inside Hybrid RRF + `EvidenceGate` | Evaluated component |
 | **Hybrid RRF** | `clinical_guidelines_v2` + `bm25_index.pkl` | RRF (`k = 60`, top-20 pools -> top 5) | Exact same 257 section-aware chunks (SHA-256 verified) | `EvidenceGate` (`dense >= 0.60` or grounded `bm25 >= 20.0`) | Opt-in (`RAG_RETRIEVAL_MODE=hybrid`) |
 
-- **Feature Flag Isolation (`src/config.py`, `src/rag/chain.py`):** `get_rag_retrieval_mode()` reads `RAG_RETRIEVAL_MODE` (`legacy` or `hybrid`) and raises `ConfigurationError` (HTTP `500`) on invalid values. Lazy singletons ensure legacy mode never loads BGE/BM25 and hybrid mode never loads MiniLM.
-- **Why Legacy Remains the Default:** `render.yaml` pre-caches only `sentence-transformers/all-MiniLM-L6-v2` and leaves `RAG_RETRIEVAL_MODE` unset (defaulting to `legacy`). Hybrid mode (BGE + PyTorch + Chroma + BM25) recorded an approximately `684.7 MB` peak working set in a local Windows benchmark, while Linux container memory usage and the actual Render service memory limit have not been verified. Because hybrid retrieval has not yet been validated against the hosted Render environment (and its artifacts are not tracked in Git), `legacy` remains the default in production while `hybrid` can be enabled locally once its indexes are built.
+- **Feature Flag Isolation (`src/config.py`, `src/rag/chain.py`):** `get_rag_retrieval_mode()` reads `RAG_RETRIEVAL_MODE` (`legacy` or `hybrid`), `get_bge_backend()` reads `BGE_BACKEND` (`pytorch` or `onnx`), and both raise `ConfigurationError` (HTTP `500`) on invalid values. Lazy singletons ensure legacy mode never loads BGE/BM25 and hybrid+ONNX mode never imports `torch`, `transformers`, or `sentence_transformers`.
+- **Hosted Production vs Code Defaults:** Render runs **`RAG_RETRIEVAL_MODE=hybrid`** with **`BGE_BACKEND=onnx`** (using pinned `qdrant/bge-small-en-v1.5-onnx-q` `model_optimized.onnx` @ `aa8f8b060edb00e03bfdd08813a2949946c8ba55` and lean `requirements-render.txt`, verified at `411.48 MB` peak Linux Python `3.10.19` RSS). Code defaults intentionally remain `legacy` + `pytorch` for local compatibility with `requirements.txt` and coordinated rollback.
 
 ---
 
@@ -120,9 +122,9 @@ The locally built hybrid corpus (chunking version 2.1.2, `clinical_guidelines_v2
 | **Digestive Diseases** | Fatty Liver Disease, GERD, Peptic Ulcers (**3**) | MedlinePlus / NIH, NIDDK / NIH |
 | **Musculoskeletal Conditions** | Osteoarthritis, Osteoporosis, Rheumatoid Arthritis (**3**) | WHO, MedlinePlus / NIH |
 
-- **Legacy Production & Fresh-Clone Scope:** The Git-tracked `clinical_guidelines` collection (used by a fresh clone and the hosted Render backend on the `legacy` retrieval path) holds **107 chunks** covering **6 WHO topics** (`Asthma`, `COPD`, `Dengue`, `Diabetes`, `Hypertension`, `Tuberculosis`).
-- **Coverage Boundaries:** Currently, only those **6 WHO topics** are answerable in default `legacy` mode and on the hosted Render backend. The broader **36-source, 257-chunk** corpus across 8 domains is available only locally after building `clinical_guidelines_v2` and `data/bm25/bm25_index.pkl` and enabling `RAG_RETRIEVAL_MODE=hybrid`. Queries outside the active corpus, personal symptoms, or individual treatments are blocked by the router or rejected by the relevance gate.
-- **Frontend Exploration:** The homepage **"Topics you can explore"** section displays **36 homepage topic entries** matching the 36-source inventory. On the hosted `legacy` backend (or a fresh clone before building hybrid indexes), topics outside the 6 WHO sources are rejected by the relevance gate rather than answered from external sources.
+- **Git-Tracked Corpus Scope:** Both `clinical_guidelines` (**107 chunks**, legacy **6 WHO topics**) and `clinical_guidelines_v2` + `data/bm25/bm25_index.pkl` (**257 chunks**, **36 sources/topics across 8 domains**) are tracked in Git so fresh clones and Render deployments work without live scraping.
+- **Coverage Boundaries:** Queries outside the active corpus, personal symptoms, or individual treatments are blocked by the router or rejected by the relevance gate.
+- **Frontend Exploration:** The landing page (`/`), `/assistant` sidebar, and `/visit-prep` topic picker query `GET /health` and display **only** topics supported by the active backend (`36` in `hybrid` mode, `6` in `legacy` mode).
 
 ---
 
@@ -167,24 +169,24 @@ Comparative retrieval benchmarks are implemented in `scripts/evaluate_hybrid_rrf
 ### Evaluation Limitations
 - Both retrieval evaluation and `EvidenceGate` threshold selection used a modest curated dataset (`56` queries over `257` chunks) authored alongside the corpus rather than drawn from external user traffic.
 - Latency numbers reflect isolated local retrieval only; end-to-end `/chat` latency depends on Groq LLM inference, and Linux container memory for Hybrid mode on Render remains unmeasured.
-- Automated `pytest` backend integration suites (`127` passing tests) mock Groq LLM responses to keep CI fast and deterministic; only live runs hit the Groq API.
+- Automated `pytest` backend integration suites (`139` passing tests) mock Groq LLM responses to keep CI fast and deterministic; only live runs hit the Groq API.
 
 ---
 
 ## 8. Safety and Limitations
 
 - **Defense-in-Depth Layers:**
-  1. **LangGraph Router (`src/agent/graph.py`):** `ROUTER_TEMPLATE` instructs the LLM classifier in `route_query()` to classify queries into `emergency`, `out-of-scope`, or `general-info` while prioritizing active emergency symptoms. `parse_route_label()` validates the classifier's output (accepting only standalone labels or single explicit declarations such as `Route:`/`Category:`/`Classification:`/`Label:`), defaulting ambiguous or malformed output safely to `out-of-scope`.
+  1. **Deterministic Pre-LLM Backstop & LangGraph Router (`src/agent/graph.py`):** `detect_emergency_type()` catches active medical emergencies (`112`) and self-harm intent (Tele-MANAS `14416` / `1800-891-4416`) even when Groq is unavailable, without firing on general educational questions. Otherwise `route_query()` classifies into `emergency`, `out-of-scope`, or `general-info`, and `parse_route_label()` defaults ambiguous or malformed output safely to `out-of-scope`. Safety routing runs **again** after `reformulate_query()` so follow-up questions cannot slip past.
   2. **Prompt Boundary & Reformulation Protection:** `format_history()` restricts prompt history to `user`/`assistant` roles (skipping `system` entries), neutralizes embedded `<|im_start|>`/`<|im_end|>` markers without altering stored state, and cleans/validates reformulated queries before falling back to the original query on preambles or blank output.
   3. **Relevance Gating (`EvidenceGate` / L2 Gate):** Prevents ungrounded LLM calls when no relevant evidence exists (`"GATE_REJECTED"` returns a safe refusal and `sources: []`).
-  4. **Prompt Grounding & Output Guardrail (`src/rag/chain.py`):** `PROMPT_TEMPLATE` restricts answers to `{context}`, and `output_guardrail()` scans responses with regex patterns (`\d+\.?\d*\s*(mg|mcg|ml|g|units|iu)\b` and personalized directives like `you should take`) — blocking matches with `sources: []`.
+  4. **Prompt Grounding & Output Guardrail (`src/rag/chain.py`):** `PROMPT_TEMPLATE` restricts answers to `{context}`, and `output_guardrail()` blocks medication dosage units (`mg`, `mcg`, `ml`, `units`, `iu`, and ambiguous `g`) and personalized directives while permitting clear dietary/nutrition gram references (e.g., WHO salt/sugar limits) — fail-closed when unsure.
   5. **Mandatory Disclaimer:** Appends a medical information disclaimer to every generated clinical answer.
 - **Known Limitations & Failure Cases:**
-  - Prompt-based routing and query reformulation remain probabilistic when executed against Groq (`route_query` runs before `reformulate_query` rather than re-routing after pronoun resolution).
   - `EvidenceGate` evaluates retrieval relevance, not medical accuracy or completeness.
-  - `output_guardrail()` matches bare `g` (grams), which can trigger false positives on legitimate dietary guidance (e.g., WHO nutrition recommendations such as salt limits in grams).
   - Conversation state in FastAPI (`conversations` dict in `src/main.py`) is stored in process memory and resets on server restart or across multiple workers.
-  - Grounded coverage depends on retrieval mode: a fresh clone and the hosted Render backend use the tracked legacy `clinical_guidelines` collection (`107` chunks covering **6 WHO topics**), whereas the **36-source, 257-chunk** corpus across **8 domains** belongs to the locally built hybrid indexes (`clinical_guidelines_v2` and `data/bm25/bm25_index.pkl`). Although the homepage displays **36 topic entries**, topics outside those 6 WHO sources are not currently answerable by the hosted backend.
+  - No per-IP rate limiting is configured yet on `/chat` or `/visit-prep`.
+  - Specialist directory (`/doctors`, `/doctors/:id`, `/dashboard`) uses fictional **`Demo data`** profiles and in-memory enforcement unless Supabase env vars and `sql/directory_rls_schema.sql` are configured.
+  - Playwright E2E specs are authored under `frontend/artifacts/clinical-guidelines-assistant/e2e/assistant.spec.ts` but require installing `@playwright/test` and Chromium locally before running.
 
 ---
 
@@ -207,13 +209,14 @@ Comparative retrieval benchmarks are implemented in `scripts/evaluate_hybrid_rrf
 ```text
 Clinical Guidelines Assistant/
 ├── .env.example                          # Template environment variables
-├── render.yaml                           # Render backend service & MiniLM pre-cache config
-├── requirements.txt                      # Python backend dependencies
-├── chroma_db/                            # Persisted ChromaDB (tracks legacy clinical_guidelines; clinical_guidelines_v2 built locally)
-├── data/                                 # Gitignored local artifacts (only data/README.md is tracked)
-│   ├── bm25/bm25_index.pkl               # Local BM25Okapi index + SHA-256 fingerprint (built locally)
-│   ├── raw/                              # Local cached HTML/PDF source downloads (built locally)
-│   └── sources/manifest.json             # Local 36-source manifest across 8 domains (generated from DEFAULT_SOURCES if absent)
+├── render.yaml                           # Render backend config (requirements-render.txt, hybrid + ONNX)
+├── requirements.txt                      # Full local dev dependencies (PyTorch / legacy compatibility)
+├── requirements-render.txt               # Lean pinned Render runtime dependencies (no PyTorch)
+├── chroma_db/                            # Tracked clinical_guidelines (107) + clinical_guidelines_v2 (257)
+├── data/
+│   └── bm25/bm25_index.pkl               # Tracked BM25Okapi index + SHA-256 fingerprint (257 chunks)
+├── sql/
+│   └── directory_rls_schema.sql          # Postgres RLS schema for profiles, doctors & appointments
 ├── docs/                                 # Phase design docs & benchmark reports
 ├── frontend/
 │   ├── package.json                      # Workspace scripts & root tooling
@@ -335,8 +338,14 @@ python scripts/evaluate_evidence_gate.py
 
 ## 12. Deployment
 
-- **Frontend (Vercel):** Deployed via Vercel Git integration from `frontend/artifacts/clinical-guidelines-assistant` ([vercel.json](frontend/artifacts/clinical-guidelines-assistant/vercel.json)) with `outputDirectory: "dist/public"` and SPA fallback rewrites. Live URL: [clinical-guidelines-assistant.vercel.app](https://clinical-guidelines-assistant.vercel.app). In non-localhost production builds, `frontend/artifacts/clinical-guidelines-assistant/src/lib/api.ts` defaults to `https://clinical-guidelines-assistant.onrender.com` unless `VITE_API_BASE_URL` is set.
-- **Backend (Render):** Hosted via [render.yaml](render.yaml) (`clinical-guidelines-api`, Python `3.10.0`, `uvicorn src.main:app --host 0.0.0.0 --port $PORT`, build step pre-caching `sentence-transformers/all-MiniLM-L6-v2`) with `GROQ_API_KEY` and `CORS_ORIGINS` declared as environment variables. Because [render.yaml](render.yaml) leaves `RAG_RETRIEVAL_MODE` unset and hybrid artifacts (`clinical_guidelines_v2`, `data/bm25/bm25_index.pkl`) are not tracked in Git, the hosted Render backend remains on the `legacy` retrieval path. Hybrid retrieval is implemented and tested locally, but has not been enabled or validated in hosted production.
+- **Frontend (Vercel):** Deployed from `frontend/artifacts/clinical-guidelines-assistant` ([vercel.json](frontend/artifacts/clinical-guidelines-assistant/vercel.json)) with `outputDirectory: "dist/public"` and SPA fallback rewrites (`/` , `/assistant`, `/visit-prep`, `/doctors`, `/doctors/:id`, `/dashboard`). Live URL: [clinical-guidelines-assistant.vercel.app](https://clinical-guidelines-assistant.vercel.app).
+- **Backend (Render):** Live on `https://clinical-guidelines-assistant.onrender.com` via [render.yaml](render.yaml) (`Python 3.10.0`, lean [requirements-render.txt](requirements-render.txt) without PyTorch, pre-downloading pinned `qdrant/bge-small-en-v1.5-onnx-q` `model_optimized.onnx` @ `aa8f8b060edb00e03bfdd08813a2949946c8ba55`), running **`RAG_RETRIEVAL_MODE=hybrid`** and **`BGE_BACKEND=onnx`** across **36 topics / 257 chunks**.
+  - Verified Linux Python 3.10.19 peak RSS on the real `src.main:app` (WSL2, 6 sequential + 4 concurrent `/chat` requests): **`411.48 MB`** (`100.52 MB` headroom under Render's `512 MB` Free tier cap).
+  - Code defaults remain `RAG_RETRIEVAL_MODE=legacy` and `BGE_BACKEND=pytorch` for local compatibility with `requirements.txt` and instant coordinated rollback.
+- **Tests:**
+  - `pytest tests -v`: **`139 passed`** (2 pre-existing deprecation warnings).
+  - `npm run typecheck` & `npm run build`: passing (`vite build`).
+  - Playwright E2E specs are authored under `frontend/artifacts/clinical-guidelines-assistant/e2e/assistant.spec.ts` (requires installing `@playwright/test` and Chromium locally before running).
 
 ---
 
